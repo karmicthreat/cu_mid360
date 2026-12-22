@@ -1,0 +1,403 @@
+//! Driver configuration, read from a task's RON `config` block.
+
+use std::net::SocketAddr;
+use std::str::FromStr;
+
+use cu29::config::{ConfigError, Value};
+use cu29::prelude::*;
+
+use crate::capture::Stream;
+use crate::ingest::RxTimestamping;
+use crate::stats::{DEFAULT_STAMP_GAP_TOLERANCE_NS, DEFAULT_WINDOW_NS, StatsLimits};
+use crate::timebase::{
+    DEFAULT_MIN_OFFSET_DRIFT_PPM, DEFAULT_MIN_OFFSET_WINDOW_NS, DEFAULT_RX_MAX_AGE_NS, DeviceClock,
+    MinOffsetFilter, SyncedMode, UnsyncedMode, saturate_u32,
+};
+
+/// Default host bind address for the point-cloud stream (Mid-360 sends to 56301).
+pub const DEFAULT_POINT_BIND: &str = "0.0.0.0:56301";
+/// Default host bind address for the IMU stream (Mid-360 sends to 56401).
+pub const DEFAULT_IMU_BIND: &str = "0.0.0.0:56401";
+/// Default host bind address for the state/health stream (Mid-360 sends to 56201).
+pub const DEFAULT_STATE_BIND: &str = "0.0.0.0:56201";
+/// Default lidar command port (we send control frames here).
+pub const DEFAULT_CMD_PORT: u16 = 56100;
+
+/// Resolved driver configuration.
+#[derive(Debug, Clone)]
+pub struct Mid360Config {
+    /// `ip:port` to bind for the point-cloud stream.
+    pub point_bind: String,
+    /// `ip:port` to bind for the IMU stream.
+    pub imu_bind: String,
+    /// `ip:port` to bind for the state/health (`0x0102`) stream.
+    pub state_bind: String,
+    /// LiDAR IP (e.g. "192.168.1.3"). If unset and `auto_configure` is on, the
+    /// lidar is found via broadcast discovery.
+    pub lidar_ip: Option<String>,
+    /// LiDAR command port for control frames.
+    pub cmd_port: u16,
+    /// This host's IP on the lidar's subnet — where the lidar should send data.
+    /// Required for `auto_configure`.
+    pub host_ip: Option<String>,
+    /// CIDR prefix length of the lidar's subnet (the Mid-360 ships on a /24).
+    /// Used to form the subnet-directed discovery broadcast on a multi-homed host.
+    pub host_prefix_len: u8,
+    /// If true, on `start()` the lidar driver discovers the lidar (if needed),
+    /// sets this host as the point-cloud + IMU destination, and (if
+    /// `start_streaming`) starts it. Default false: pure passive listener.
+    pub auto_configure: bool,
+    /// If true, send the work-mode "start" command (part of `auto_configure`,
+    /// or on its own if `lidar_ip` is set).
+    pub start_streaming: bool,
+    /// Whether to request IMU data when configuring/starting.
+    pub enable_imu: bool,
+
+    // --- timing / watchdog / record-replay (all default to today's behaviour) ---
+    /// `rx_timestamping`: `off` | `software` | `hardware` (Linux only).
+    /// Default `off`, or `software` when `capture_thread` is on.
+    pub rx_timestamping: RxTimestamping,
+    /// `rx_hardware_is_copper_time`: the NIC's PTP hardware clock is the copper
+    /// timebase, so hardware receive stamps can be used as copper time as they
+    /// are (default false: hardware stamps feed only the statistics).
+    pub rx_hardware_is_copper_time: bool,
+    /// `clock_synced`: `anchor` | `passthrough` | `host_now`. Default per task:
+    /// `anchor` for the lidar and both batch tasks, `host_now` for the plain
+    /// IMU task (each plain task's original stamping). In a batch, every mode
+    /// but `host_now` places a packet by its lidar stamp, so a batch is spaced
+    /// by the lidar stamps; an explicit `host_now` gives the whole batch the
+    /// cycle's time.
+    ///
+    /// `passthrough` is the right setting when copper runs on the same master
+    /// clock as the lidar (PTP). With `anchor`, the point and IMU tasks each
+    /// anchor on their own first synced packet, so their timelines can differ
+    /// by the difference between those two packets' transit times (no shared
+    /// clock between the tasks yet).
+    pub clock_synced: SyncedMode,
+    /// `clock_unsynced`: `host_now` | `min_offset`. Default per task:
+    /// `host_now` for the single-packet tasks, `min_offset` for the batch tasks
+    /// (where `host_now` would give every packet of a batch the cycle's time).
+    pub clock_unsynced: UnsyncedMode,
+    /// `min_offset_window_ms`: sliding window of the `min_offset` filter.
+    pub min_offset_window_ns: u64,
+    /// `min_offset_drift_ppm`: drift allowance of the `min_offset` filter.
+    pub min_offset_drift_ppm: u32,
+    /// `stats_window_ms`: watchdog-statistics window (default 1000 ms).
+    pub stats_window_ns: u64,
+    /// `stamp_gap_tolerance_ns`: allowed deviation of consecutive device-stamp
+    /// spacing from the header's nominal spacing before it counts as a gap error.
+    pub stamp_gap_tolerance_ns: u64,
+    /// Watchdog limits (`expect_synced`, `max_transit_ns`,
+    /// `max_transit_spread_ns`, `max_lost_per_window`, `min_packets_per_window`),
+    /// all off by default.
+    pub stats_limits: StatsLimits,
+    /// `record_pcap`: write every received datagram to this pcap file. One file
+    /// per task: a task recording to a path another task is recording fails to
+    /// build until that recording has finished.
+    pub record_pcap: Option<String>,
+    /// `replay_pcap`: read datagrams from this pcap instead of a socket (the
+    /// task binds nothing and does no device bring-up). A merged file with
+    /// several streams is fine (the bind port picks one); the recorder does not
+    /// write one.
+    pub replay_pcap: Option<String>,
+    /// `replay_pace`: release replayed datagrams at their captured rate.
+    pub replay_pace: bool,
+
+    // --- event capture (default: off for the single-packet tasks) ---
+    /// `capture_thread`: read the socket on a capture thread into a ring
+    /// (see [`crate::capture`]). Default `false` for `Mid360Lidar` /
+    /// `Mid360Imu` / `Mid360Health`, `true` for the batch tasks (an explicit
+    /// `false` makes a batch task read the socket directly, backlog unknown).
+    pub capture_thread: bool,
+    /// `ring_slots`: capture-ring size; default per stream (points 1,024, IMU
+    /// 256, state 8).
+    pub ring_slots: Option<usize>,
+    /// `capture_priority`: `SCHED_FIFO` priority 1–99 for the capture thread
+    /// (Linux); unset = scheduling unchanged.
+    pub capture_priority: Option<u8>,
+    /// `capture_cpu`: CPU to pin the capture thread to (Linux); unset =
+    /// unchanged.
+    pub capture_cpu: Option<usize>,
+}
+
+/// Read an optional key of type `T` (`None` when absent or with no config).
+fn get<T>(config: Option<&ComponentConfig>, key: &str) -> CuResult<Option<T>>
+where
+    T: for<'a> TryFrom<&'a Value, Error = ConfigError>,
+{
+    Ok(match config {
+        Some(c) => c.get::<T>(key)?,
+        None => None,
+    })
+}
+
+/// Read an optional enumerated string key through its `FromStr` (whose error is
+/// the accepted spellings), naming the key in the error.
+fn get_enum<T: FromStr<Err = &'static str>>(
+    config: Option<&ComponentConfig>,
+    key: &str,
+) -> CuResult<Option<T>> {
+    get::<String>(config, key)?
+        .map(|v| {
+            v.parse().map_err(|accepted| {
+                CuError::from(format!("mid360: {key} = {v:?}; expected {accepted}"))
+            })
+        })
+        .transpose()
+}
+
+/// Parse an `ip:port` bind address.
+pub(crate) fn parse_bind(bind: &str) -> std::io::Result<SocketAddr> {
+    bind.parse()
+        .map_err(|_| std::io::Error::other(format!("invalid bind address: {bind}")))
+}
+
+impl Mid360Config {
+    /// The [`DeviceClock`] these keys select.
+    #[must_use]
+    pub fn device_clock(&self) -> DeviceClock {
+        DeviceClock::with_modes(
+            self.clock_synced,
+            self.clock_unsynced,
+            MinOffsetFilter::new(self.min_offset_window_ns, self.min_offset_drift_ppm),
+        )
+    }
+
+    /// How old a live receive stamp of `stream` may be and still be believed:
+    /// twice the time its capture ring holds (`ring_slots` × the stream's
+    /// nominal spacing), and at least [`DEFAULT_RX_MAX_AGE_NS`] (5 s).
+    #[must_use]
+    pub fn rx_max_age_ns(&self, stream: Stream) -> u64 {
+        let slots = self.ring_slots.unwrap_or(stream.default_ring_slots()) as u64;
+        slots
+            .saturating_mul(stream.nominal_period_ns())
+            .saturating_mul(2)
+            .max(DEFAULT_RX_MAX_AGE_NS)
+    }
+
+    /// Read the config with the lidar's defaults (`clock_synced = anchor`).
+    pub fn from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
+        Self::read(config, SyncedMode::Anchor, UnsyncedMode::HostNow, false)
+    }
+
+    /// Read the config with the point-batch task's defaults: the lidar's, but
+    /// `capture_thread` defaults to on and `clock_unsynced` to `min_offset`.
+    pub fn point_batch_from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
+        Self::read(config, SyncedMode::Anchor, UnsyncedMode::MinOffset, true)
+    }
+
+    /// Read the config with the IMU-batch task's defaults, the same as the
+    /// point batch's: `capture_thread` on, `clock_synced` `anchor` (not the
+    /// plain IMU task's `host_now`, which would give every sample of a batch
+    /// the cycle's time) and `clock_unsynced` `min_offset`.
+    pub fn imu_batch_from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
+        Self::read(config, SyncedMode::Anchor, UnsyncedMode::MinOffset, true)
+    }
+
+    /// Read the config with the IMU task's defaults: as
+    /// [`from_component`](Self::from_component), but an unset `clock_synced`
+    /// is `host_now`, so IMU samples keep host time unless asked otherwise.
+    pub fn imu_from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
+        Self::read(config, SyncedMode::HostNow, UnsyncedMode::HostNow, false)
+    }
+
+    /// `capture_default`: whether an unset `capture_thread` means on. An
+    /// unset `rx_timestamping` follows the mechanism: `software` with the
+    /// capture thread (kernel stamps where the OS has them, else the thread's
+    /// own), `off` on a socket read directly.
+    fn read(
+        c: Option<&ComponentConfig>,
+        synced_default: SyncedMode,
+        unsynced_default: UnsyncedMode,
+        capture_default: bool,
+    ) -> CuResult<Self> {
+        let capture_thread = get(c, "capture_thread")?.unwrap_or(capture_default);
+        let rx_default = if capture_thread {
+            RxTimestamping::Software
+        } else {
+            RxTimestamping::Off
+        };
+        let capture_priority = match get::<u32>(c, "capture_priority")? {
+            Some(p @ 1..=99) => Some(p as u8),
+            Some(p) => {
+                return Err(CuError::from(format!(
+                    "mid360: capture_priority = {p}; expected 1..=99"
+                )));
+            }
+            None => None,
+        };
+        Ok(Self {
+            point_bind: get::<String>(c, "point_bind")?
+                .unwrap_or_else(|| DEFAULT_POINT_BIND.to_string()),
+            imu_bind: get::<String>(c, "imu_bind")?.unwrap_or_else(|| DEFAULT_IMU_BIND.to_string()),
+            state_bind: get::<String>(c, "state_bind")?
+                .unwrap_or_else(|| DEFAULT_STATE_BIND.to_string()),
+            lidar_ip: get(c, "lidar_ip")?,
+            cmd_port: get::<u32>(c, "cmd_port")?.map_or(DEFAULT_CMD_PORT, |v| v as u16),
+            host_ip: get(c, "host_ip")?,
+            host_prefix_len: get::<u32>(c, "host_prefix_len")?.map_or(24, |v| v as u8),
+            auto_configure: get(c, "auto_configure")?.unwrap_or(false),
+            start_streaming: get(c, "start_streaming")?.unwrap_or(false),
+            enable_imu: get(c, "enable_imu")?.unwrap_or(true),
+            rx_timestamping: get_enum(c, "rx_timestamping")?.unwrap_or(rx_default),
+            rx_hardware_is_copper_time: get(c, "rx_hardware_is_copper_time")?.unwrap_or(false),
+            clock_synced: get_enum(c, "clock_synced")?.unwrap_or(synced_default),
+            clock_unsynced: get_enum(c, "clock_unsynced")?.unwrap_or(unsynced_default),
+            min_offset_window_ns: get::<u64>(c, "min_offset_window_ms")?
+                .map_or(DEFAULT_MIN_OFFSET_WINDOW_NS, |ms| {
+                    ms.saturating_mul(1_000_000)
+                }),
+            min_offset_drift_ppm: get::<u64>(c, "min_offset_drift_ppm")?
+                .map_or(DEFAULT_MIN_OFFSET_DRIFT_PPM, saturate_u32),
+            stats_window_ns: get::<u64>(c, "stats_window_ms")?
+                .map_or(DEFAULT_WINDOW_NS, |ms| ms.max(1).saturating_mul(1_000_000)),
+            stamp_gap_tolerance_ns: get::<u64>(c, "stamp_gap_tolerance_ns")?
+                .unwrap_or(DEFAULT_STAMP_GAP_TOLERANCE_NS),
+            stats_limits: StatsLimits {
+                expect_synced: get(c, "expect_synced")?.unwrap_or(false),
+                max_transit_ns: get::<u64>(c, "max_transit_ns")?,
+                max_transit_spread_ns: get::<u64>(c, "max_transit_spread_ns")?,
+                max_lost_per_window: get::<u64>(c, "max_lost_per_window")?,
+                min_packets_per_window: get::<u64>(c, "min_packets_per_window")?,
+            },
+            record_pcap: get(c, "record_pcap")?,
+            replay_pcap: get(c, "replay_pcap")?,
+            replay_pace: get(c, "replay_pace")?.unwrap_or(false),
+            capture_thread,
+            ring_slots: get::<u32>(c, "ring_slots")?.map(|n| (n as usize).max(1)),
+            capture_priority,
+            capture_cpu: get::<u32>(c, "capture_cpu")?.map(|n| n as usize),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_keep_todays_behaviour() {
+        let c = Mid360Config::from_component(None).expect("defaults");
+        assert_eq!(c.rx_timestamping, RxTimestamping::Off);
+        assert!(!c.rx_hardware_is_copper_time);
+        assert_eq!(c.clock_synced, SyncedMode::Anchor);
+        assert_eq!(c.clock_unsynced, UnsyncedMode::HostNow);
+        let imu = Mid360Config::imu_from_component(None).expect("defaults");
+        assert_eq!(imu.clock_synced, SyncedMode::HostNow, "IMU keeps host time");
+        assert_eq!(imu.clock_unsynced, UnsyncedMode::HostNow);
+        assert_eq!(c.stats_limits, StatsLimits::default());
+        assert!(c.record_pcap.is_none() && c.replay_pcap.is_none() && !c.replay_pace);
+        assert_eq!(c.stats_window_ns, DEFAULT_WINDOW_NS);
+    }
+
+    #[test]
+    fn timing_keys_parse() {
+        let mut cc = ComponentConfig::new();
+        cc.set("rx_timestamping", "hardware".to_string());
+        cc.set("clock_synced", "passthrough".to_string());
+        cc.set("clock_unsynced", "min_offset".to_string());
+        cc.set("min_offset_window_ms", 500u32);
+        cc.set("stats_window_ms", 250u32);
+        cc.set("max_transit_ns", 2_000_000u32);
+        cc.set("min_packets_per_window", 1_000u32);
+        cc.set("replay_pcap", "/tmp/x.pcap".to_string());
+        let c = Mid360Config::from_component(Some(&cc)).expect("parse");
+        assert_eq!(c.rx_timestamping, RxTimestamping::Hardware);
+        assert_eq!(c.clock_synced, SyncedMode::Passthrough);
+        assert_eq!(c.clock_unsynced, UnsyncedMode::MinOffset);
+        assert_eq!(c.min_offset_window_ns, 500_000_000);
+        assert_eq!(c.stats_window_ns, 250_000_000);
+        assert_eq!(c.stats_limits.max_transit_ns, Some(2_000_000));
+        assert_eq!(c.stats_limits.min_packets_per_window, Some(1_000));
+        assert_eq!(c.replay_pcap.as_deref(), Some("/tmp/x.pcap"));
+    }
+
+    #[test]
+    fn imu_clock_keys_are_independent() {
+        // Setting only the unsynced mode must not switch synced IMU packets
+        // from host time to the anchor.
+        let mut cc = ComponentConfig::new();
+        cc.set("clock_unsynced", "min_offset".to_string());
+        let c = Mid360Config::imu_from_component(Some(&cc)).expect("parse");
+        assert_eq!(c.clock_synced, SyncedMode::HostNow);
+        assert_eq!(c.clock_unsynced, UnsyncedMode::MinOffset);
+    }
+
+    /// A task config parsed from RON (bool keys cannot be set from Rust).
+    fn ron_config(entries: &str) -> ComponentConfig {
+        let ron = format!(r#"(tasks: [(id: "t", type: "T", config: {{ {entries} }})], cnx: [])"#);
+        let cfg = cu29::config::read_configuration_str(ron, None).expect("RON");
+        let graph = cfg.get_graph(None).expect("graph");
+        graph.get_all_nodes()[0]
+            .1
+            .get_instance_config()
+            .expect("config")
+            .clone()
+    }
+
+    #[test]
+    fn capture_keys_parse_and_batch_defaults() {
+        let c = Mid360Config::from_component(None).unwrap();
+        assert!(!c.capture_thread);
+        assert_eq!(
+            (c.ring_slots, c.capture_priority, c.capture_cpu),
+            (None, None, None)
+        );
+        let b = Mid360Config::point_batch_from_component(None).unwrap();
+        assert!(b.capture_thread);
+        assert_eq!(b.rx_timestamping, RxTimestamping::Software);
+        assert_eq!(b.clock_synced, SyncedMode::Anchor);
+        let i = Mid360Config::imu_batch_from_component(None).unwrap();
+        // Both batch tasks place synced packets by their lidar stamps; the
+        // plain IMU task keeps host time.
+        assert_eq!(i.clock_synced, SyncedMode::Anchor);
+        // Batch tasks place unsynced packets by their own stamps; plain tasks
+        // keep host time.
+        assert_eq!(b.clock_unsynced, UnsyncedMode::MinOffset);
+        assert_eq!(i.clock_unsynced, UnsyncedMode::MinOffset);
+        assert_eq!(c.clock_unsynced, UnsyncedMode::HostNow);
+        let p = Mid360Config::imu_from_component(None).unwrap();
+        assert_eq!(p.clock_unsynced, UnsyncedMode::HostNow);
+        assert_eq!(p.clock_synced, SyncedMode::HostNow);
+        // A receive stamp may be as old as twice what the ring holds, ≥ 5 s.
+        assert_eq!(i.rx_max_age_ns(Stream::Imu), 5_000_000_000);
+        let big = ron_config(r#""ring_slots": 4096"#);
+        let big = Mid360Config::imu_batch_from_component(Some(&big)).unwrap();
+        assert_eq!(big.rx_max_age_ns(Stream::Imu), 2 * 4096 * 5_000_000);
+        let mut cc = ComponentConfig::new();
+        cc.set("ring_slots", 64u32);
+        cc.set("capture_priority", 80u32);
+        cc.set("capture_cpu", 3u32);
+        cc.set("rx_timestamping", "off".to_string());
+        let c = Mid360Config::from_component(Some(&cc)).unwrap();
+        assert_eq!(
+            (c.ring_slots, c.capture_priority, c.capture_cpu),
+            (Some(64), Some(80), Some(3))
+        );
+        let b = Mid360Config::point_batch_from_component(Some(&cc)).unwrap();
+        assert_eq!(b.rx_timestamping, RxTimestamping::Off, "explicit key wins");
+        cc.set("capture_priority", 0u32);
+        assert!(Mid360Config::from_component(Some(&cc)).is_err());
+    }
+
+    #[test]
+    fn defaults_follow_the_capture_mechanism() {
+        // A single-packet task with the capture thread stamps by default.
+        let on = ron_config(r#""capture_thread": true"#);
+        let c = Mid360Config::imu_from_component(Some(&on)).unwrap();
+        assert!(c.capture_thread);
+        assert_eq!(c.rx_timestamping, RxTimestamping::Software);
+        // A batch task told to read the socket directly does, unstamped.
+        let off = ron_config(r#""capture_thread": false"#);
+        let b = Mid360Config::point_batch_from_component(Some(&off)).unwrap();
+        assert!(!b.capture_thread);
+        assert_eq!(b.rx_timestamping, RxTimestamping::Off);
+    }
+
+    #[test]
+    fn bad_enum_spelling_is_a_config_error() {
+        let mut cc = ComponentConfig::new();
+        cc.set("rx_timestamping", "on".to_string());
+        assert!(Mid360Config::from_component(Some(&cc)).is_err());
+    }
+}

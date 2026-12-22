@@ -1,0 +1,38 @@
+[package]
+name = "cu_mid360"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+authors = ["Richard Nienhuis"]
+license = "Apache-2.0"
+description = "Copper (cu29) driver for the Livox Mid-360 lidar: point cloud, IMU and health over UDP."
+keywords = ["copper", "cu29", "livox", "mid360", "lidar"]
+categories = ["science::robotics", "hardware-support"]
+repository = "https://github.com/karmicthreat/cu_mid360"
+exclude = ["tests/", ".github/"]
+
+[package.metadata.copper]
+kind = "source"
+domains = ["sensor/lidar", "sensor/imu"]
+environments = ["host"]
+
+[dependencies]
+cu29 = "=1.4.0"
+cu-sensor-payloads = "=1.4.0"
+# cu29's own bincode fork: the versions must match.
+bincode = { package = "cu-bincode", version = "~2.3.0", default-features = false, features = ["derive", "alloc"] }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+crc = "3"
+zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
+socket2 = "0.5"
+
+# Kernel receive timestamps, `recvmmsg` and capture-thread scheduling.
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.31", default-features = false, features = ["socket", "uio", "net", "sched"] }
+thread-priority = "3"
+
+[dev-dependencies]
+proptest = "1"
+
+# Keeps the crate independent of any parent workspace.
+[workspace]

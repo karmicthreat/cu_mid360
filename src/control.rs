@@ -1,0 +1,785 @@
+//! Control plane: discover a Mid-360 and tell it where to send its data.
+//!
+//! Implements the Livox command protocol needed to bring a Mid-360 online:
+//!
+//! 1. [`discover_one`] / [`discover_one_from`] — broadcast a discovery query
+//!    (`0x0000`) on UDP 56000 and read the (broadcast) reply to learn the lidar's
+//!    IP, serial number and command port. [`discover_one_from`] sends a
+//!    subnet-directed broadcast for the host's subnet, so it works on a
+//!    **multi-homed host** where the limited broadcast would leave the wrong
+//!    interface.
+//! 2. [`set_host_destination`] — tell the lidar which host IP + ports to stream
+//!    the point cloud and IMU to (set-parameters command `0x0100`, keys `0x0006`
+//!    / `0x0007`).
+//! 3. [`start_streaming`] — set work mode to "normal" so it actually streams.
+//!
+//! [`configure`] runs all three in order. Assumes a single lidar.
+//!
+//! ## Frame format (little-endian)
+//! ```text
+//!   [0]      sof          0xAA
+//!   [1]      version      0x00
+//!   [2..4)   length       u16  total frame length (24 + payload)
+//!   [4..8)   seq_num      u32
+//!   [8..10)  cmd_id       u16
+//!   [10]     cmd_type     u8   0=request, 1=ack
+//!   [11]     sender_type  u8   0=host
+//!   [12..18) reserved     [u8;6]
+//!   [18..20) crc16        u16  CRC-16/CCITT-FALSE over bytes [0..18)
+//!   [20..24) crc32        u32  CRC-32/ISO-HDLC over the payload (0 if empty)
+//!   [24..]   payload
+//! ```
+//! Set-parameters (`0x0100`) payload is a TLV list:
+//! `key_num: u16, reserved: u16, then {key: u16, len: u16, value: [u8; len]}…`
+//! Each host-IP config value is 8 bytes: `host_ip[4]` (network order) +
+//! `host_port: u16` + `lidar_port: u16`.
+//!
+//! The tests check it against a frame that a live Mid-360 accepted.
+
+use std::io::{self, ErrorKind};
+use std::net::{Ipv4Addr, UdpSocket};
+use std::time::{Duration, Instant};
+
+use crc::{CRC_16_IBM_3740, CRC_32_ISO_HDLC, Crc};
+
+const CRC16: Crc<u16> = Crc::<u16>::new(&CRC_16_IBM_3740); // CCITT-FALSE
+const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC); // IEEE / zlib
+
+const SOF: u8 = 0xAA;
+const VERSION: u8 = 0x00;
+const HEADER_LEN: usize = 24;
+const TYPE_REQ: u8 = 0x00;
+const TYPE_ACK: u8 = 0x01;
+const SENDER_HOST: u8 = 0x00;
+
+const CMD_DISCOVERY: u16 = 0x0000;
+const CMD_PARAM_CONFIG: u16 = 0x0100;
+
+/// Livox device-type codes this driver accepts (from the discovery ACK). The
+/// Mid-360 and its Mid-360S sibling share this UDP data/control protocol; other Livox devices are rejected.
+const DEV_TYPE_MID360: u8 = 9;
+const DEV_TYPE_MID360S: u8 = 35;
+
+/// State/health-push host-IP config (`0x0005`). Tells the lidar where to push `0x0102` frames.
+const KEY_STATE_HOST_IP: u16 = 0x0005;
+const KEY_POINT_HOST_IP: u16 = 0x0006;
+const KEY_IMU_HOST_IP: u16 = 0x0007;
+const KEY_WORK_MODE: u16 = 0x001A;
+const KEY_IMU_DATA_EN: u16 = 0x001C;
+const WORK_MODE_NORMAL: u8 = 0x01;
+/// "Wake-up" work mode: the device stays powered/responsive but stops sampling,
+/// so it no longer pushes point/IMU data. Used to gracefully stop a stream we
+/// started (see [`stop_streaming`]).
+const WORK_MODE_WAKEUP: u8 = 0x02;
+
+/// UDP port the lidar listens on for discovery broadcasts (and the host binds).
+pub const DISCOVERY_PORT: u16 = 56000;
+/// Default lidar command port.
+pub const DEFAULT_CMD_PORT: u16 = 56100;
+/// Default lidar source port for the point-cloud stream.
+pub const LIDAR_POINT_PORT: u16 = 56300;
+/// Default lidar source port for the IMU stream.
+pub const LIDAR_IMU_PORT: u16 = 56400;
+/// Default lidar source port for the state/health (`0x0102`) push stream.
+pub const LIDAR_STATE_PORT: u16 = 56200;
+
+// --- framing ---------------------------------------------------------------
+
+/// Build a complete command frame (24-byte header + payload + CRCs).
+pub fn build_frame(seq: u32, cmd_id: u16, cmd_type: u8, payload: &[u8]) -> Vec<u8> {
+    let total = (HEADER_LEN + payload.len()) as u16;
+    let mut f = vec![0u8; HEADER_LEN];
+    f[0] = SOF;
+    f[1] = VERSION;
+    f[2..4].copy_from_slice(&total.to_le_bytes());
+    f[4..8].copy_from_slice(&seq.to_le_bytes());
+    f[8..10].copy_from_slice(&cmd_id.to_le_bytes());
+    f[10] = cmd_type;
+    f[11] = SENDER_HOST;
+    // [12..18) reserved = 0
+    let crc16 = CRC16.checksum(&f[0..18]);
+    f[18..20].copy_from_slice(&crc16.to_le_bytes());
+    let crc32 = CRC32.checksum(payload);
+    f[20..24].copy_from_slice(&crc32.to_le_bytes());
+    f.extend_from_slice(payload);
+    f
+}
+
+/// A parsed command frame (header fields + payload), used for replies.
+#[derive(Debug, Clone)]
+pub struct Frame {
+    pub seq: u32,
+    pub cmd_id: u16,
+    pub cmd_type: u8,
+    pub payload: Vec<u8>,
+}
+
+/// Why a received buffer is not a well-formed control frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ParseFrameError {
+    /// Fewer than the 24-byte header was received.
+    TooShort,
+    /// The start-of-frame byte was not `0xAA`.
+    BadSof,
+    /// The `length` field is smaller than the header or larger than the buffer.
+    BadLength,
+}
+
+impl std::fmt::Display for ParseFrameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            ParseFrameError::TooShort => "buffer shorter than the 24-byte header",
+            ParseFrameError::BadSof => "missing 0xAA start-of-frame byte",
+            ParseFrameError::BadLength => {
+                "length field is smaller than the header or larger than the buffer"
+            }
+        })
+    }
+}
+
+impl std::error::Error for ParseFrameError {}
+
+/// Parse a received command frame, or report why it isn't well-formed.
+pub fn parse_frame(buf: &[u8]) -> Result<Frame, ParseFrameError> {
+    if buf.len() < HEADER_LEN {
+        return Err(ParseFrameError::TooShort);
+    }
+    if buf[0] != SOF {
+        return Err(ParseFrameError::BadSof);
+    }
+    let length = u16::from_le_bytes([buf[2], buf[3]]) as usize;
+    // `length` counts the whole frame (header + payload); reject a frame that
+    // claims fewer bytes than the 24-byte header or more than we received.
+    if length < HEADER_LEN || length > buf.len() {
+        return Err(ParseFrameError::BadLength);
+    }
+    Ok(Frame {
+        seq: u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]),
+        cmd_id: u16::from_le_bytes([buf[8], buf[9]]),
+        cmd_type: buf[10],
+        payload: buf[HEADER_LEN..length].to_vec(),
+    })
+}
+
+// --- discovery -------------------------------------------------------------
+
+/// A discovered Mid-360.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredLidar {
+    pub ip: Ipv4Addr,
+    pub serial: String,
+    pub dev_type: u8,
+    pub cmd_port: u16,
+}
+
+/// Decode a discovery ACK payload (the body of a `0x0000` ACK frame) into a
+/// [`DiscoveredLidar`]. Pure, no I/O — the wire-format source of truth for
+/// discovery, separately testable like the [`crate::protocol`] parsers.
+///
+/// Payload layout (little-endian): `ret(1) dev_type(1) serial[16] ip[4]
+/// cmd_port(2)`. The lidar's IP is taken from this payload, **not** from the
+/// UDP source address. Returns `None` if the payload is shorter than 24 bytes.
+pub fn parse_discovery_ack(p: &[u8]) -> Option<DiscoveredLidar> {
+    if p.len() < 24 {
+        return None;
+    }
+    let dev_type = p[1];
+    let serial = String::from_utf8_lossy(&p[2..18])
+        .trim_end_matches('\0')
+        .to_string();
+    let ip = Ipv4Addr::new(p[18], p[19], p[20], p[21]);
+    let cmd_port = u16::from_le_bytes([p[22], p[23]]);
+    Some(DiscoveredLidar {
+        ip,
+        serial,
+        dev_type,
+        cmd_port,
+    })
+}
+
+/// Decide whether a received frame is a usable Mid-360 (or Mid-360S) discovery
+/// ACK and decode it. Rejects non-discovery / non-ACK frames, a non-zero
+/// discovery return code, an unsupported device type, and unparseable payloads —
+/// so a mixed network or an error reply can't latch the wrong device.
+fn accept_discovery(frame: &Frame) -> Option<DiscoveredLidar> {
+    if frame.cmd_id == CMD_DISCOVERY
+        && frame.cmd_type == TYPE_ACK
+        && frame.payload.first() == Some(&0) // ret == 0 (success)
+        && let Some(lidar) = parse_discovery_ack(&frame.payload)
+        && (lidar.dev_type == DEV_TYPE_MID360 || lidar.dev_type == DEV_TYPE_MID360S)
+    {
+        Some(lidar)
+    } else {
+        None
+    }
+}
+
+/// Compute the subnet-directed broadcast address for `ip` given a CIDR
+/// `prefix_len` (e.g. `24` → `a.b.c.255`). Sending here — from a socket bound to
+/// `ip` — makes the query egress that interface on a multi-homed host instead of
+/// the default route. `prefix_len` is clamped to 32; `0` yields the limited
+/// broadcast `255.255.255.255`.
+fn subnet_broadcast(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
+    let host_mask: u32 = if prefix_len >= 32 {
+        0
+    } else {
+        u32::MAX >> prefix_len
+    };
+    Ipv4Addr::from(u32::from(ip) | host_mask)
+}
+
+/// Send the discovery query to each address in `dsts` and return the first
+/// Mid-360 (or Mid-360S) that answers. Shared by [`discover_one`] and
+/// [`discover_one_from`].
+///
+/// The socket is bound to `0.0.0.0` deliberately: the Mid-360 answers a discovery
+/// query with a **broadcast**, and on macOS/BSD a socket bound to a specific
+/// unicast address does not receive broadcast datagrams. Interface selection is
+/// done by the *destination* instead — a subnet-directed broadcast (e.g.
+/// `192.168.1.255`) is routed out that subnet's NIC even on a multi-homed host.
+fn discover_impl(dsts: &[Ipv4Addr], timeout: Duration) -> io::Result<DiscoveredLidar> {
+    let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))?;
+    sock.set_broadcast(true)?;
+    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
+
+    let query = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+    // Best-effort: succeed as long as at least one destination accepts the send
+    // (e.g. the limited broadcast may be rejected on some hosts while the
+    // subnet-directed one goes out).
+    let send_round = || -> io::Result<()> {
+        let mut sent = false;
+        let mut last_err = None;
+        for dst in dsts {
+            match sock.send_to(&query, (*dst, DISCOVERY_PORT)) {
+                Ok(_) => sent = true,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        match (sent, last_err) {
+            (true, _) => Ok(()),
+            (false, Some(e)) => Err(e),
+            (false, None) => Err(io::Error::other("no discovery destinations")),
+        }
+    };
+
+    // The lidar answers a broadcast query; send a few times to cover loss.
+    for _ in 0..3 {
+        send_round()?;
+    }
+
+    let mut buf = [0u8; 256];
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            let dsts_desc = dsts
+                .iter()
+                .map(Ipv4Addr::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!(
+                    "no Mid-360 answered discovery on UDP {DISCOVERY_PORT} (queried {dsts_desc}). \
+                     Check: this host has a static IP on the lidar's subnet; the lidar is powered \
+                     and on the same L2 segment; a firewall isn't dropping UDP {DISCOVERY_PORT}; \
+                     and, on a multi-homed host, that the subnet-directed broadcast matches the \
+                     lidar's subnet (pass the right host IP / prefix, or use --lidar-ip to skip \
+                     discovery)."
+                ),
+            ));
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, _src)) => {
+                // We also receive our own broadcast query here; `accept_discovery`
+                // ignores it (it's a request, not an ACK).
+                if let Ok(frame) = parse_frame(&buf[..n])
+                    && let Some(lidar) = accept_discovery(&frame)
+                {
+                    return Ok(lidar);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                let _ = send_round();
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Broadcast a discovery query (the limited broadcast `255.255.255.255`) and
+/// return the first Mid-360 (or Mid-360S) that answers. Assumes a single lidar.
+///
+/// On a **multi-homed host** (e.g. Wi-Fi + the lidar's ethernet) the limited
+/// broadcast egresses the default-route interface, which may not be the lidar's —
+/// prefer [`discover_one_from`] with this host's IP on the lidar subnet.
+pub fn discover_one(timeout: Duration) -> io::Result<DiscoveredLidar> {
+    discover_impl(&[Ipv4Addr::BROADCAST], timeout)
+}
+
+/// Discover a Mid-360 on the subnet of `host_ip`: send the **subnet-directed**
+/// broadcast for `prefix_len` (e.g. `192.168.1.255` for `192.168.1.5/24`),
+/// which the routing table sends out that subnet's interface even on a
+/// multi-homed host, with the limited broadcast as a fallback. The query socket
+/// stays bound to `0.0.0.0` so the device's broadcast reply is received. `host_ip`
+/// is used only to derive the subnet — it is **not** bound. Assumes a single lidar.
+pub fn discover_one_from(
+    host_ip: Ipv4Addr,
+    prefix_len: u8,
+    timeout: Duration,
+) -> io::Result<DiscoveredLidar> {
+    let directed = subnet_broadcast(host_ip, prefix_len);
+    // Subnet-directed broadcast first (routes out host_ip's NIC); add the limited
+    // broadcast as a fallback unless prefix_len already collapsed to it.
+    let mut dsts = vec![directed];
+    if directed != Ipv4Addr::BROADCAST {
+        dsts.push(Ipv4Addr::BROADCAST);
+    }
+    discover_impl(&dsts, timeout)
+}
+
+// --- set-parameters commands ----------------------------------------------
+
+/// Encode an 8-byte host-IP-config value: ip[4] (network order) + host_port + lidar_port.
+fn host_ip_value(host_ip: Ipv4Addr, host_port: u16, lidar_port: u16) -> [u8; 8] {
+    let o = host_ip.octets();
+    let mut v = [0u8; 8];
+    v[0..4].copy_from_slice(&o);
+    v[4..6].copy_from_slice(&host_port.to_le_bytes());
+    v[6..8].copy_from_slice(&lidar_port.to_le_bytes());
+    v
+}
+
+/// Build a set-parameters (`0x0100`) TLV payload from `(key, value)` entries.
+fn build_param_payload(entries: &[(u16, &[u8])]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.extend_from_slice(&(entries.len() as u16).to_le_bytes()); // key_num
+    p.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    for (key, value) in entries {
+        p.extend_from_slice(&key.to_le_bytes());
+        p.extend_from_slice(&(value.len() as u16).to_le_bytes());
+        p.extend_from_slice(value);
+    }
+    p
+}
+
+/// Status fields from a set-params / work-mode ACK payload. `ret_code` is the
+/// overall result (0 = success); `error_key` names the offending parameter key
+/// and is only meaningful when `ret_code` is nonzero. Both zero means success.
+///
+// The `{ret_code: u8, error_key: u16}` layout was confirmed on a live Mid-360
+// for the success case only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AckStatus {
+    ret_code: u8,
+    error_key: u16,
+}
+
+/// Decode an [`AckStatus`] from a set-params ACK payload (`u8` return code then
+/// a `u16` error key). A payload shorter than 3 bytes is a malformed/truncated
+/// ACK and is reported as an error rather than silently treated as success.
+fn parse_ack_status(payload: &[u8]) -> io::Result<AckStatus> {
+    if payload.len() < 3 {
+        return Err(io::Error::other(format!(
+            "truncated set-params ACK: {} payload byte(s), need >= 3",
+            payload.len()
+        )));
+    }
+    Ok(AckStatus {
+        ret_code: payload[0],
+        error_key: u16::from_le_bytes([payload[1], payload[2]]),
+    })
+}
+
+/// Send a command to the lidar and wait for its matching ACK (best-effort
+/// resend on timeout). Returns the decoded [`AckStatus`].
+fn send_await_ack(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    frame: &[u8],
+    expect_cmd_id: u16,
+    timeout: Duration,
+) -> io::Result<AckStatus> {
+    let sock = UdpSocket::bind("0.0.0.0:0")?;
+    sock.set_read_timeout(Some(Duration::from_millis(300)))?;
+    sock.send_to(frame, (lidar_ip, cmd_port))?;
+
+    let mut buf = [0u8; 1024];
+    let deadline = Instant::now() + timeout;
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                format!("no ACK for cmd 0x{expect_cmd_id:04X} from {lidar_ip}"),
+            ));
+        }
+        match sock.recv_from(&mut buf) {
+            Ok((n, _src)) => {
+                if let Ok(f) = parse_frame(&buf[..n])
+                    && f.cmd_id == expect_cmd_id
+                    && f.cmd_type == TYPE_ACK
+                {
+                    return parse_ack_status(&f.payload);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                let _ = sock.send_to(frame, (lidar_ip, cmd_port));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn check_ack(ack: AckStatus, what: &str) -> io::Result<()> {
+    if ack.ret_code == 0 && ack.error_key == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "{what}: lidar rejected the command (ret={}, error_key=0x{:04X})",
+            ack.ret_code, ack.error_key
+        )))
+    }
+}
+
+/// Tell the lidar to stream its point cloud, IMU, **and** state/health pushes to
+/// `host_ip` at the given host ports (lidar source ports default to
+/// 56300 / 56400 / 56200). The state key (`0x0005`) is what makes the lidar push
+/// `0x0102` frames to the [`crate::Mid360Health`] task.
+pub fn set_host_destination(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    host_ip: Ipv4Addr,
+    point_host_port: u16,
+    imu_host_port: u16,
+    state_host_port: u16,
+    timeout: Duration,
+) -> io::Result<()> {
+    let point = host_ip_value(host_ip, point_host_port, LIDAR_POINT_PORT);
+    let imu = host_ip_value(host_ip, imu_host_port, LIDAR_IMU_PORT);
+    let state = host_ip_value(host_ip, state_host_port, LIDAR_STATE_PORT);
+    let payload = build_param_payload(&[
+        (KEY_POINT_HOST_IP, &point),
+        (KEY_IMU_HOST_IP, &imu),
+        (KEY_STATE_HOST_IP, &state),
+    ]);
+    let frame = build_frame(1, CMD_PARAM_CONFIG, TYPE_REQ, &payload);
+    let ack = send_await_ack(lidar_ip, cmd_port, &frame, CMD_PARAM_CONFIG, timeout)?;
+    check_ack(ack, "set_host_destination")
+}
+
+/// Set work mode to "normal" (start streaming), optionally enabling IMU data.
+pub fn start_streaming(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    enable_imu: bool,
+    timeout: Duration,
+) -> io::Result<()> {
+    let mut entries: Vec<(u16, &[u8])> = vec![(KEY_WORK_MODE, &[WORK_MODE_NORMAL][..])];
+    if enable_imu {
+        entries.push((KEY_IMU_DATA_EN, &[0x01][..]));
+    }
+    let payload = build_param_payload(&entries);
+    let frame = build_frame(2, CMD_PARAM_CONFIG, TYPE_REQ, &payload);
+    let ack = send_await_ack(lidar_ip, cmd_port, &frame, CMD_PARAM_CONFIG, timeout)?;
+    check_ack(ack, "start_streaming")
+}
+
+/// Set work mode to "wake-up" — the graceful inverse of [`start_streaming`]: the
+/// device stops sampling (no more point/IMU pushes) but stays responsive. Used on
+/// task shutdown so a lidar we provisioned doesn't keep blasting UDP at a host
+/// port we're about to release. Best-effort; callers log and continue on failure.
+///
+// Like `start_streaming`, this is a `0x0100` work-mode frame, but the
+// wake-up value has not been checked against a real lidar's ACK.
+pub fn stop_streaming(lidar_ip: Ipv4Addr, cmd_port: u16, timeout: Duration) -> io::Result<()> {
+    let payload = build_param_payload(&[(KEY_WORK_MODE, &[WORK_MODE_WAKEUP][..])]);
+    let frame = build_frame(3, CMD_PARAM_CONFIG, TYPE_REQ, &payload);
+    let ack = send_await_ack(lidar_ip, cmd_port, &frame, CMD_PARAM_CONFIG, timeout)?;
+    check_ack(ack, "stop_streaming")
+}
+
+/// One-shot bring-up: discover the lidar (unless `lidar_ip` is given), point its
+/// point-cloud + IMU streams at this host, and optionally start streaming.
+/// Returns the lidar's IP. Single-lidar assumption.
+///
+/// Discovery (when `lidar_ip` is `None`) binds to `host_ip` and sends the
+/// subnet-directed broadcast for `host_prefix_len` (use `24` for the Mid-360's
+/// default /24), so it works on a multi-homed host.
+#[allow(clippy::too_many_arguments)]
+pub fn configure(
+    host_ip: Ipv4Addr,
+    point_host_port: u16,
+    imu_host_port: u16,
+    state_host_port: u16,
+    lidar_ip: Option<Ipv4Addr>,
+    host_prefix_len: u8,
+    cmd_port: u16,
+    start: bool,
+    enable_imu: bool,
+    timeout: Duration,
+) -> io::Result<Ipv4Addr> {
+    let lidar = match lidar_ip {
+        Some(ip) => ip,
+        None => discover_one_from(host_ip, host_prefix_len, timeout)?.ip,
+    };
+    set_host_destination(
+        lidar,
+        cmd_port,
+        host_ip,
+        point_host_port,
+        imu_host_port,
+        state_host_port,
+        timeout,
+    )?;
+    if start {
+        start_streaming(lidar, cmd_port, enable_imu, timeout)?;
+    }
+    Ok(lidar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn host_ip_value_layout() {
+        // 192.168.192.5, host 56301, lidar 56300  ->  c0a8c005 eddb ecdb
+        let v = host_ip_value(Ipv4Addr::new(192, 168, 192, 5), 56301, 56300);
+        assert_eq!(v, unhex("c0a8c005eddbecdb").as_slice());
+    }
+
+    #[test]
+    fn parse_frame_reports_typed_errors_and_accepts_header_only() {
+        // Empty / shorter than the 24-byte header.
+        assert!(matches!(parse_frame(&[]), Err(ParseFrameError::TooShort)));
+        // Wrong start-of-frame byte.
+        let mut f = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+        f[0] = 0x00;
+        assert!(matches!(parse_frame(&f), Err(ParseFrameError::BadSof)));
+        // length field smaller than the header.
+        let mut f = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+        f[2..4].copy_from_slice(&10u16.to_le_bytes());
+        assert!(matches!(parse_frame(&f), Err(ParseFrameError::BadLength)));
+        // length claims more bytes than the buffer actually holds.
+        let mut f = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+        f[2..4].copy_from_slice(&64u16.to_le_bytes());
+        assert!(matches!(parse_frame(&f), Err(ParseFrameError::BadLength)));
+        // Boundary: length == HEADER_LEN (a header-only frame) is accepted and
+        // yields an empty payload (the case the dropped `.max()` clamp masked).
+        let f = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+        let parsed = parse_frame(&f).expect("header-only frame parses");
+        assert!(parsed.payload.is_empty());
+    }
+
+    #[test]
+    fn accept_discovery_rejects_wrong_device_and_error_replies() {
+        fn ack(ret: u8, dev_type: u8) -> Frame {
+            let mut p = vec![0u8; 24];
+            p[0] = ret;
+            p[1] = dev_type;
+            p[2..6].copy_from_slice(b"3GGD");
+            p[18..22].copy_from_slice(&[192, 168, 1, 100]);
+            p[22..24].copy_from_slice(&DEFAULT_CMD_PORT.to_le_bytes());
+            Frame {
+                seq: 0,
+                cmd_id: CMD_DISCOVERY,
+                cmd_type: TYPE_ACK,
+                payload: p,
+            }
+        }
+        // A valid Mid-360 success ACK is accepted.
+        assert!(accept_discovery(&ack(0, DEV_TYPE_MID360)).is_some());
+        // The Mid-360S sibling is accepted too.
+        assert!(accept_discovery(&ack(0, DEV_TYPE_MID360S)).is_some());
+        // Non-zero return code (error reply) is rejected.
+        assert!(accept_discovery(&ack(1, DEV_TYPE_MID360)).is_none());
+        // A different Livox device type (e.g. Mid-40 = 1) is rejected.
+        assert!(accept_discovery(&ack(0, 0x01)).is_none());
+        // A non-ACK (request) frame is rejected.
+        let mut req = ack(0, DEV_TYPE_MID360);
+        req.cmd_type = TYPE_REQ;
+        assert!(accept_discovery(&req).is_none());
+    }
+
+    #[test]
+    fn parse_ack_status_rejects_truncated_payload() {
+        assert!(parse_ack_status(&[]).is_err());
+        // A short payload must be a clean error, not an index panic.
+        let e = parse_ack_status(&[0, 0]).unwrap_err();
+        assert!(
+            e.to_string().contains("truncated"),
+            "want a clean truncation error, got: {e}"
+        );
+        // Distinct, non-palindromic bytes pin both the field offsets and the
+        // little-endian order of error_key (a swapped read would give 0x0600).
+        assert_eq!(
+            parse_ack_status(&[0x01, 0x06, 0x00]).unwrap(),
+            AckStatus {
+                ret_code: 1,
+                error_key: 0x0006
+            }
+        );
+    }
+
+    #[test]
+    fn check_ack_requires_ret_and_error_key_zero() {
+        assert!(
+            check_ack(
+                AckStatus {
+                    ret_code: 0,
+                    error_key: 0
+                },
+                "t"
+            )
+            .is_ok()
+        );
+        // A per-key rejection (ret==0 but error_key!=0) must NOT read as success.
+        let e = check_ack(
+            AckStatus {
+                ret_code: 0,
+                error_key: 0x0006,
+            },
+            "t",
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("0006"), "message was: {e}");
+        assert!(
+            check_ack(
+                AckStatus {
+                    ret_code: 1,
+                    error_key: 0
+                },
+                "t"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn discovery_query_is_header_only_with_zero_crc32() {
+        let f = build_frame(0, CMD_DISCOVERY, TYPE_REQ, &[]);
+        assert_eq!(f.len(), HEADER_LEN);
+        assert_eq!(f[0], SOF);
+        assert_eq!(u16::from_le_bytes([f[8], f[9]]), CMD_DISCOVERY);
+        assert_eq!(u32::from_le_bytes([f[20], f[21], f[22], f[23]]), 0); // empty payload
+    }
+
+    #[test]
+    fn parse_discovery_ack_extracts_ip_sn_port() {
+        let mut p = vec![0u8; 24];
+        p[0] = 0; // ret
+        p[1] = 0x09; // dev_type = MID-360
+        p[2..6].copy_from_slice(b"3GGD"); // serial (rest zero-padded)
+        p[18..22].copy_from_slice(&[192, 168, 1, 100]);
+        p[22..24].copy_from_slice(&56100u16.to_le_bytes());
+        let d = parse_discovery_ack(&p).unwrap();
+        assert_eq!(d.ip, Ipv4Addr::new(192, 168, 1, 100));
+        assert_eq!(d.dev_type, 0x09);
+        assert_eq!(d.cmd_port, 56100);
+        assert_eq!(d.serial, "3GGD");
+    }
+
+    #[test]
+    fn subnet_broadcast_directed_addresses() {
+        let ip = Ipv4Addr::new(192, 168, 192, 5);
+        // Octet-aligned prefixes.
+        assert_eq!(subnet_broadcast(ip, 24), Ipv4Addr::new(192, 168, 192, 255));
+        assert_eq!(subnet_broadcast(ip, 16), Ipv4Addr::new(192, 168, 255, 255));
+        assert_eq!(subnet_broadcast(ip, 8), Ipv4Addr::new(192, 255, 255, 255));
+        // Non-octet-aligned (/20 → 12 host bits): 10.0.5.7 → 10.0.15.255.
+        assert_eq!(
+            subnet_broadcast(Ipv4Addr::new(10, 0, 5, 7), 20),
+            Ipv4Addr::new(10, 0, 15, 255)
+        );
+        // Edges: /32 is the host itself; /0 is the limited broadcast.
+        assert_eq!(subnet_broadcast(ip, 32), ip);
+        assert_eq!(subnet_broadcast(ip, 0), Ipv4Addr::BROADCAST);
+        // > 32 clamps to /32 (no shift-overflow panic).
+        assert_eq!(subnet_broadcast(ip, 33), ip);
+    }
+
+    #[test]
+    fn crc_variants_match_standard_check_vectors() {
+        // Pin the CRC choice unambiguously: the standard check value of
+        // "123456789" is 0x29B1 for CRC-16/CCITT-FALSE and 0xCBF43926 for
+        // CRC-32/ISO-HDLC (zlib). These are the variants Livox uses.
+        assert_eq!(CRC16.checksum(b"123456789"), 0x29B1);
+        assert_eq!(CRC32.checksum(b"123456789"), 0xCBF4_3926);
+    }
+
+    /// Golden vector: the set-destination request (point + IMU, seq=1) that a live
+    /// Mid-360 accepted, captured on the wire. It
+    /// proves the TLV (incl. the reserved u16), the host-IP value encoding and
+    /// both CRCs.
+    #[test]
+    fn golden_set_host_destination_frame() {
+        let host = Ipv4Addr::new(192, 168, 192, 5);
+        let point = host_ip_value(host, 56301, 56300);
+        let imu = host_ip_value(host, 56401, 56400);
+        let payload = build_param_payload(&[(KEY_POINT_HOST_IP, &point), (KEY_IMU_HOST_IP, &imu)]);
+        let frame = build_frame(1, CMD_PARAM_CONFIG, TYPE_REQ, &payload);
+        let golden = unhex(concat!(
+            "aa003400010000000001000000000000", // sof, version, length, seq, cmd, type, sender
+            "0000c923d29927ea",                 // reserved, CRC-16, CRC-32
+            "02000000",                         // key_num=2, reserved=0
+            "06000800c0a8c005eddbecdb",         // point: host 56301, lidar 56300
+            "07000800c0a8c00551dc50dc",         // imu:   host 56401, lidar 56400
+        ));
+        assert_eq!(frame, golden);
+    }
+
+    /// The live path also sends the state destination (`0x0005`).
+    #[test]
+    fn state_destination_entry_layout() {
+        let state = host_ip_value(Ipv4Addr::new(192, 168, 192, 5), 56201, 56200);
+        assert_eq!(
+            build_param_payload(&[(KEY_STATE_HOST_IP, &state)]),
+            unhex("0100000005000800c0a8c00589db88db")
+        );
+    }
+
+    #[test]
+    fn param_payload_has_keynum_and_reserved() {
+        let v = [0u8; 8];
+        let p = build_param_payload(&[(KEY_POINT_HOST_IP, &v)]);
+        assert_eq!(u16::from_le_bytes([p[0], p[1]]), 1); // key_num
+        assert_eq!(u16::from_le_bytes([p[2], p[3]]), 0); // reserved
+        assert_eq!(u16::from_le_bytes([p[4], p[5]]), KEY_POINT_HOST_IP);
+        assert_eq!(u16::from_le_bytes([p[6], p[7]]), 8); // length
+    }
+
+    #[test]
+    fn golden_stop_streaming_payload_is_work_mode_wakeup() {
+        // The graceful shutdown command must set work mode to WAKE-UP (0x02) — the
+        // value that stops sampling while keeping the device responsive — NOT Sleep
+        // (0x03) or back to Normal (0x01). Pin the exact TLV bytes so a regression
+        // to a different work mode is caught off-hardware.
+        let payload = build_param_payload(&[(KEY_WORK_MODE, &[WORK_MODE_WAKEUP][..])]);
+        let golden_payload = unhex(concat!(
+            "01000000", // key_num=1, reserved=0
+            "1a000100", // key=0x001A (work mode), len=1
+            "02",       // value = WORK_MODE_WAKEUP
+        ));
+        assert_eq!(payload, golden_payload);
+
+        // The framed command `stop_streaming` sends round-trips through the parser
+        // (CRC-16 + CRC-32 valid) as a set-params (0x0100) request.
+        let frame = build_frame(3, CMD_PARAM_CONFIG, TYPE_REQ, &payload);
+        assert_eq!(frame[0], SOF);
+        assert_eq!(
+            u16::from_le_bytes([frame[2], frame[3]]) as usize,
+            frame.len()
+        );
+        let parsed = parse_frame(&frame).expect("stop_streaming frame is well-formed");
+        assert_eq!(parsed.cmd_id, CMD_PARAM_CONFIG);
+        assert_eq!(parsed.cmd_type, TYPE_REQ);
+        assert_eq!(parsed.payload, payload);
+    }
+}

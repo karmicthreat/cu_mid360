@@ -1,0 +1,20 @@
+// Compile-time wiring check for the batch tasks (see tests/batch_graph.rs):
+// both outputs of each batch task are connected; the point batches are not
+// logged, and their statistics are logged through a `Mid360StatsRelay`.
+(
+    tasks: [
+        (id: "points", type: "cu_mid360::Mid360PointBatchSource", logging: (enabled: false)),
+        (id: "imu", type: "cu_mid360::Mid360ImuBatchSource"),
+        (id: "point_stats", type: "cu_mid360::Mid360StatsRelay"),
+        (id: "point_sink", type: "PointBatchSink"),
+        (id: "imu_sink", type: "ImuBatchSink"),
+        (id: "imu_stats_sink", type: "StatsSink"),
+    ],
+    cnx: [
+        (src: "points", dst: "point_sink", msg: "cu_mid360::Mid360PointBatch"),
+        (src: "points", dst: "point_stats", msg: "cu_mid360::Mid360StreamStats"),
+        (src: "point_stats", dst: "__nc__", msg: "cu_mid360::Mid360StreamStats"),
+        (src: "imu", dst: "imu_sink", msg: "cu_mid360::Mid360ImuBatch"),
+        (src: "imu", dst: "imu_stats_sink", msg: "cu_mid360::Mid360StreamStats"),
+    ],
+)

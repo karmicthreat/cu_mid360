@@ -1,0 +1,18 @@
+// Compile-time wiring check for the opt-in `*WithStats` tasks (see
+// tests/stats_graph.rs): both outputs of each task are connected by message type.
+(
+    tasks: [
+        (id: "lidar", type: "cu_mid360::Mid360LidarWithStats"),
+        (id: "imu", type: "cu_mid360::Mid360ImuWithStats"),
+        (id: "cloud_sink", type: "CloudSink"),
+        (id: "imu_sink", type: "ImuSink"),
+        (id: "lidar_stats_sink", type: "StatsSink"),
+        (id: "imu_stats_sink", type: "StatsSink"),
+    ],
+    cnx: [
+        (src: "lidar", dst: "cloud_sink", msg: "cu_mid360::Mid360PointCloud"),
+        (src: "lidar", dst: "lidar_stats_sink", msg: "cu_mid360::Mid360StreamStats"),
+        (src: "imu", dst: "imu_sink", msg: "cu_sensor_payloads::ImuPayload"),
+        (src: "imu", dst: "imu_stats_sink", msg: "cu_mid360::Mid360StreamStats"),
+    ],
+)
