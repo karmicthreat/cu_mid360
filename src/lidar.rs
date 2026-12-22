@@ -19,9 +19,9 @@ use crate::protocol::{
     CartesianHighPoint, HEADER_LEN, Reject, cartesian_high_points, classify_data, point_drop_reason,
 };
 use crate::ratelimit::RateLimiter;
-use crate::stats::{Mid360StreamStats, StreamStatsAccumulator};
+use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
-use crate::tracker::{StatsTask, StreamTracker, StreamWatch, WithStats};
+use crate::tracker::{StreamTracker, StreamWatch};
 
 mod batch;
 pub use batch::Mid360PointBatchSource;
@@ -156,7 +156,7 @@ impl Mid360Lidar {
     /// re-provision without re-discovery.
     ///
     /// `with_stats`: keep a statistics window even when no limit is configured
-    /// (the [`Mid360LidarWithStats`] task publishes it).
+    /// (the batch task publishes it).
     fn from_config(cfg: Mid360Config, source: Box<dyn PacketSource>, with_stats: bool) -> Self {
         let wants_control = cfg.auto_configure || cfg.start_streaming;
         let owns_device = wants_control && source.is_live();
@@ -217,7 +217,7 @@ impl Mid360Lidar {
         config: Option<&ComponentConfig>,
         source: Box<dyn PacketSource>,
     ) -> CuResult<Self> {
-        <Self as StatsTask>::build(config, Some(source), false)
+        Self::assemble(Mid360Config::from_component(config)?, Some(source), false)
     }
 
     fn parsed_lidar_ip(&self) -> Option<Ipv4Addr> {
@@ -370,7 +370,7 @@ impl CuSrcTask for Mid360Lidar {
     type Output<'m> = output_msg!(Mid360PointCloud);
 
     fn new(config: Option<&ComponentConfig>, _res: Self::Resources<'_>) -> CuResult<Self> {
-        <Self as StatsTask>::build(config, None, false)
+        Self::assemble(Mid360Config::from_component(config)?, None, false)
     }
 
     fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
@@ -422,7 +422,7 @@ impl CuSrcTask for Mid360Lidar {
     }
 
     fn process(&mut self, ctx: &CuContext, new_msg: &mut Self::Output<'_>) -> CuResult<()> {
-        self.step(ctx, new_msg).map(|_| ())
+        self.step(ctx, new_msg)
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
@@ -446,47 +446,8 @@ impl CuSrcTask for Mid360Lidar {
     }
 }
 
-/// [`Mid360Lidar`] with a second output: the point stream's watchdog
-/// statistics ([`Mid360StreamStats`]), set once per statistics window (about
-/// once a second) and empty on every other cycle. See [`WithStats`] for why
-/// this is a separate task type.
-///
-/// ```ron
-/// (id: "lidar", type: "cu_mid360::Mid360LidarWithStats", config: { ... }),
-/// cnx: [
-///     (src: "lidar", dst: "mapper", msg: "cu_mid360::Mid360PointCloud"),
-///     (src: "lidar", dst: "monitor", msg: "cu_mid360::Mid360StreamStats"),
-/// ]
-/// ```
-pub type Mid360LidarWithStats = WithStats<Mid360Lidar>;
-
-impl StatsTask for Mid360Lidar {
-    type Payload = Mid360PointCloud;
-
-    /// Build from config, around `source` or (if `None`) the source the config
-    /// names, keeping a statistics window if `with_stats`.
-    fn build(
-        config: Option<&ComponentConfig>,
-        source: Option<Box<dyn PacketSource>>,
-        with_stats: bool,
-    ) -> CuResult<Self> {
-        Self::assemble(Mid360Config::from_component(config)?, source, with_stats)
-    }
-
-    /// One cycle: receive and convert at most one point packet into `new_msg`,
-    /// and return the statistics window if it closed this cycle.
-    fn step(
-        &mut self,
-        ctx: &CuContext,
-        new_msg: &mut CuMsg<Self::Payload>,
-    ) -> CuResult<Option<Mid360StreamStats>> {
-        self.step_one(ctx, new_msg)
-    }
-}
-
 impl Mid360Lidar {
-    /// [`StatsTask::build`] for an already-read config (the batch task reads it
-    /// with its own defaults).
+    /// Build around `source` or (if `None`) the source the config names.
     fn assemble(
         cfg: Mid360Config,
         source: Option<Box<dyn PacketSource>>,
@@ -506,11 +467,7 @@ impl Mid360Lidar {
         Ok(Self::from_config(cfg, source, with_stats))
     }
 
-    fn step_one(
-        &mut self,
-        ctx: &CuContext,
-        new_msg: &mut CuMsg<Mid360PointCloud>,
-    ) -> CuResult<Option<Mid360StreamStats>> {
+    fn step(&mut self, ctx: &CuContext, new_msg: &mut CuMsg<Mid360PointCloud>) -> CuResult<()> {
         let pc = new_msg.payload_mut().insert(Mid360PointCloud::default());
 
         // Scope the source borrow to the recv itself so the stall watchdog (and
@@ -527,11 +484,11 @@ impl Mid360Lidar {
             }
             None => {
                 new_msg.clear_payload();
-                return Ok(None);
+                return Ok(());
             }
         };
         let now = ctx.now();
-        let closed = self.tracker.poll(ctx, now, counts).stats;
+        self.tracker.poll(ctx, now, counts);
         let dg = match recv {
             Ok(Some(dg)) => dg,
             // No datagram this cycle (WouldBlock / connect-refused on a wrong IP):
@@ -539,7 +496,7 @@ impl Mid360Lidar {
             Ok(None) => {
                 self.maybe_self_heal(ctx, now);
                 new_msg.clear_payload();
-                return Ok(closed);
+                return Ok(());
             }
             Err(e) => return Err(CuError::new_with_cause("mid360: point recv", e)),
         };
@@ -574,7 +531,7 @@ impl Mid360Lidar {
                 // destination and makes the mis-mode observable.)
                 self.maybe_self_heal(ctx, now);
                 new_msg.clear_payload();
-                return Ok(closed);
+                return Ok(());
             }
         };
 
@@ -611,7 +568,7 @@ impl Mid360Lidar {
             start: base,
             end: base + CuDuration::from(header.time_interval_ns()),
         });
-        Ok(closed)
+        Ok(())
     }
 }
 
@@ -946,41 +903,28 @@ mod tests {
                 .has_watch()
         );
         let src = Box::new(ScriptedSource::new(vec![]));
-        let with_stats = <Mid360Lidar as StatsTask>::build(None, Some(src), true).unwrap();
+        let cfg = Mid360Config::from_component(None).unwrap();
+        let with_stats = Mid360Lidar::from_config(cfg, src, true);
         assert!(with_stats.tracker.has_watch());
     }
 
     #[test]
     fn plain_task_reports_what_its_capture_ring_lost() {
         // A plain task reading a ring (as with `capture_thread: true`) sees the
-        // ring's overwrites in its statistics, like the batch tasks.
+        // ring's overwrites, like the batch tasks.
         let (mut p, c) = crate::ring::ring(2, 1500);
         let from = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 56300);
         for _ in 0..5 {
             assert!(p.push(&point_packet(0, 0, 96), from, None, None));
         }
         let mut task =
-            Mid360LidarWithStats::with_source(None, Box::new(crate::capture::RingSource::new(c)))
-                .unwrap();
-        let (ctx, mock) = CuContext::new_mock_clock();
-        let mut out = (
-            CuMsg::<Mid360PointCloud>::default(),
-            CuMsg::<Mid360StreamStats>::default(),
-        );
-        task.process(&ctx, &mut out).unwrap();
-        mock.set_value(2_000_000_000);
-        task.process(&ctx, &mut out).unwrap();
-        let s = out.1.payload().expect("window closed");
-        assert_eq!(
-            (s.packets, s.ring_dropped),
-            (1, 3),
-            "the second packet opens the next window"
-        );
+            Mid360Lidar::with_source(None, Box::new(crate::capture::RingSource::new(c))).unwrap();
+        assert!(drive(&mut task).payload().is_some());
+        assert_eq!(task.tracker.capture_last().ring_dropped, 3);
     }
 
-    /// A plain task reading the socket directly keeps `main`'s behaviour: what
-    /// sat in the kernel buffer before `start()` is delivered, nothing is
-    /// discarded (follow-up 3 applies to the batch tasks only). Loopback.
+    /// A plain task reading the socket directly delivers what sat in the kernel
+    /// buffer before `start()`; only the batch tasks discard it. Loopback.
     #[test]
     fn plain_task_on_a_socket_keeps_what_queued_before_start() {
         use std::time::{Duration, Instant};

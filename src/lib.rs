@@ -14,7 +14,7 @@
 //! * [`Mid360PointBatchSource`] / [`Mid360ImuBatchSource`] — every point packet
 //!   / IMU sample since the previous cycle as one [`Mid360PointBatch`] /
 //!   [`Mid360ImuBatch`], read by a [`capture`] thread into a lock-free
-//!   [`ring`] so none waits on the copper loop (plus [`Mid360StreamStats`]).
+//!   ring so none waits on the copper loop (plus [`Mid360StreamStats`]).
 //!
 //! The wire parsing lives in [`protocol`] (pure, no I/O, unit-tested). The tasks
 //! drive it through the [`ingest`] [`PacketSource`] seam (the production
@@ -25,8 +25,8 @@
 //!
 //! Timing and health: [`timebase`] maps device stamps onto copper time
 //! ([`DeviceClock`], [`MinOffsetFilter`]); [`stats`] keeps per-window watchdog
-//! statistics, published by the opt-in [`Mid360LidarWithStats`] /
-//! [`Mid360ImuWithStats`] tasks as a second output ([`Mid360StreamStats`]).
+//! statistics, published by the batch tasks as a second output
+//! ([`Mid360StreamStats`]).
 //!
 //! ## Usage (RON)
 //! ```ron
@@ -54,7 +54,7 @@ pub mod control;
 pub mod ingest;
 pub mod pcap;
 pub mod protocol;
-pub mod ring;
+mod ring;
 pub mod stats;
 pub mod timebase;
 
@@ -79,15 +79,12 @@ pub use control::{
     DiscoveredLidar, configure, discover_one, set_host_destination, start_streaming, stop_streaming,
 };
 pub use health::{Mid360Health, Mid360HealthStatus};
-pub use imu::{Mid360Imu, Mid360ImuBatchSource, Mid360ImuWithStats};
+pub use imu::{Mid360Imu, Mid360ImuBatchSource};
 pub use ingest::{
     AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,
     RecordingSource, RxStamp, RxStampKind, RxTimestamping, ScriptedSource,
 };
-pub use lidar::{
-    MAX_POINTS, Mid360Lidar, Mid360LidarWithStats, Mid360PointBatchSource, Mid360PointCloud,
-};
+pub use lidar::{MAX_POINTS, Mid360Lidar, Mid360PointBatchSource, Mid360PointCloud};
 pub use protocol::StateInfo;
 pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
 pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};
-pub use tracker::{BatchSource, WithStats};

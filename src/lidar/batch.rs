@@ -23,7 +23,8 @@ use crate::tracker::{BatchSource, BatchTask, StreamTracker};
 /// unknown). Everything else is [`Mid360Lidar`]'s: the same config keys,
 /// `auto_configure` bring-up, stall self-heal, stop, sequence accounting and
 /// `DeviceClock` mapping, applied to every packet. A different type from
-/// `Mid360Lidar`, whose output is unchanged; see [`BatchSource`].
+/// `Mid360Lidar`, whose output is unchanged. Tests and simulation can inject a
+/// source with `with_source`.
 ///
 /// To log the statistics while the point batches are not logged, connect the
 /// statistics to a [`Mid360StatsRelay`](crate::Mid360StatsRelay).
@@ -312,7 +313,7 @@ mod tests {
 
     /// Synced packets with the default `anchor`: like unsynced ones, placed by
     /// their lidar stamps, strictly increasing within and across batches
-    /// (follow-up 1: the point batch's synced path, checked).
+    /// (the point batch's synced path, checked).
     #[test]
     fn synced_batch_is_spaced_by_the_lidar_stamps_by_default() {
         let (mut p, c) = ring(1024, 1500);
@@ -384,7 +385,7 @@ mod tests {
     /// `start()` and before its first cycle. What queued meanwhile (here
     /// enough to overwrite the ring) is dropped at the top of the first cycle,
     /// with the counters re-baselined: the first batch reports no loss and
-    /// holds nothing from before that cycle (follow-up 2).
+    /// holds nothing from before that cycle.
     #[test]
     fn first_cycle_discards_what_queued_after_start() {
         let (mut p, c) = ring(1024, 1500);
@@ -420,7 +421,7 @@ mod tests {
 
     /// A batch task reading the socket directly (`capture_thread: false`)
     /// does not deliver what sat in the kernel buffer before it started; what
-    /// is sent after its first cycle arrives (follow-up 3). Loopback.
+    /// is sent after its first cycle arrives. Loopback.
     #[test]
     fn direct_socket_batch_drops_what_was_sent_before_start() {
         use std::net::UdpSocket;

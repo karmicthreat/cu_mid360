@@ -166,6 +166,7 @@ pub fn parse_frame(buf: &[u8]) -> Result<Frame, ParseFrameError> {
 
 /// A discovered Mid-360.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DiscoveredLidar {
     pub ip: Ipv4Addr,
     pub serial: String,

@@ -82,8 +82,7 @@ cnx: [
 ],
 ```
 
-`Mid360LidarWithStats` and `Mid360ImuWithStats` add the same output to the
-single-packet tasks. A point batch log is about 2 MB/s.
+A point batch log is about 2 MB/s.
 
 ## Configuration
 

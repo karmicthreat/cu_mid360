@@ -575,6 +575,7 @@ const KEY_HMS_CODE: u16 = 0x8011; // [u32; 8]
 /// all zero in the bundled capture (no PTP), so only synthetic tests cover
 /// them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub struct StateInfo {
     /// Key `0x8006`: device work state (1 = normal/sampling).
     pub work_state: u8,

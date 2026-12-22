@@ -25,6 +25,7 @@ pub const DEFAULT_CMD_PORT: u16 = 56100;
 
 /// Resolved driver configuration.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct Mid360Config {
     /// `ip:port` to bind for the point-cloud stream.
     pub point_bind: String,

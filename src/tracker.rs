@@ -10,8 +10,8 @@
 //! packet, and [`poll`](StreamTracker::poll) once per cycle with its source's
 //! counts.
 //!
-//! [`WithStats`] is the task wrapper that publishes those statistics as a
-//! second output.
+//! [`BatchSource`] is the task that drains a stream into batches and publishes
+//! those statistics as a second output.
 
 use cu29::prelude::*;
 
@@ -115,6 +115,18 @@ impl StreamTracker {
             discards_any_source: false,
             watch,
         }
+    }
+
+    /// Packets lost so far, from `udp_cnt` gaps.
+    #[cfg(test)]
+    pub(crate) fn lost_total(&self) -> u64 {
+        self.lost_total
+    }
+
+    /// The source's counts as of the last poll or restart.
+    #[cfg(test)]
+    pub(crate) fn capture_last(&self) -> CaptureCounts {
+        self.capture_last
     }
 
     /// Whether a statistics window is kept.
@@ -437,84 +449,6 @@ pub(crate) struct Polled {
     pub(crate) stats: Option<Mid360StreamStats>,
     /// What the source lost or refused since the previous poll.
     pub(crate) capture: CaptureCounts,
-}
-
-/// A data task that can keep and hand back per-window statistics: the inner
-/// task of [`WithStats`]. Implemented by `Mid360Lidar` and `Mid360Imu`.
-pub trait StatsTask: CuSrcTask + Sized {
-    /// The task's own output payload.
-    type Payload: CuMsgPayload;
-
-    /// Build from config around `source`, or (if `None`) the source the config
-    /// names; `with_stats` keeps a statistics window even with no limit set.
-    fn build(
-        config: Option<&ComponentConfig>,
-        source: Option<Box<dyn PacketSource>>,
-        with_stats: bool,
-    ) -> CuResult<Self>;
-
-    /// One cycle into `msg`, returning the statistics window if it closed.
-    fn step(
-        &mut self,
-        ctx: &CuContext,
-        msg: &mut CuMsg<Self::Payload>,
-    ) -> CuResult<Option<Mid360StreamStats>>;
-}
-
-/// A data task with a second output: its stream's watchdog statistics
-/// ([`Mid360StreamStats`]), set once per statistics window (about once a
-/// second) and empty on every other cycle. Use it through the
-/// `Mid360LidarWithStats` / `Mid360ImuWithStats` aliases.
-///
-/// Why a wrapper rather than a second output on the plain tasks: cu29
-/// supports multi-output tasks (`output_msg!(A, B)`), but requires every output
-/// of a task to be connected or explicitly `__nc__` in the RON graph. Changing
-/// the plain tasks' output types would break every existing graph and their
-/// public `process` signatures; this opt-in wrapper is the least invasive way
-/// to publish the statistics. Same config keys and behaviour.
-#[derive(Reflect)]
-pub struct WithStats<T> {
-    inner: T,
-}
-
-impl<T> Freezable for WithStats<T> {}
-
-impl<T: StatsTask> WithStats<T> {
-    /// Construct with an injected [`PacketSource`] instead of the source the
-    /// config names (see `Mid360Lidar::with_source`).
-    pub fn with_source(
-        config: Option<&ComponentConfig>,
-        source: Box<dyn PacketSource>,
-    ) -> CuResult<Self> {
-        Ok(Self {
-            inner: T::build(config, Some(source), true)?,
-        })
-    }
-}
-
-impl<T: StatsTask> CuSrcTask for WithStats<T> {
-    type Resources<'r> = ();
-    type Output<'m> = output_msg!(T::Payload, Mid360StreamStats);
-
-    fn new(config: Option<&ComponentConfig>, _res: Self::Resources<'_>) -> CuResult<Self> {
-        Ok(Self {
-            inner: T::build(config, None, true)?,
-        })
-    }
-
-    fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
-        self.inner.start(ctx)
-    }
-
-    fn process(&mut self, ctx: &CuContext, new_msg: &mut Self::Output<'_>) -> CuResult<()> {
-        let (msg, stats) = new_msg;
-        publish_stats(stats, self.inner.step(ctx, msg)?);
-        Ok(())
-    }
-
-    fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
-        self.inner.stop(ctx)
-    }
 }
 
 /// Set `out` to a closed statistics window (time of validity: its end), or

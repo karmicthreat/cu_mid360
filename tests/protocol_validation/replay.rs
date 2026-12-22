@@ -2,23 +2,21 @@
 //! `udp_cnt` semantics check.
 //!
 //! * `PcapReplaySource` reads `tests/data/mid360.pcap` (an ordinary Wireshark
-//!   capture) and the `*WithStats` tasks turn it into clouds / IMU samples and
+//!   capture) and the batch tasks turn it into points / IMU samples and
 //!   per-window watchdog statistics; the totals must match the capture facts.
 //! * `udp_cnt` is checked to be a **free-running per-stream `u16`** (it does not
 //!   restart per frame): consecutive packets step by exactly +1 across the whole
 //!   capture while `frame_cnt` never changes — which is what
 //!   `protocol::classify_seq` assumes (wrapping +1 = in order).
-//!
-//! An extra capture can be checked the same way, read-only, without copying it
-//! into the repo: `CU_MID360_EXTRA_PCAP=/path/to/capture.pcap cargo test
-//! extra_capture -- --nocapture` (skipped when the variable is unset).
 
 use cu_mid360::config::{DEFAULT_IMU_BIND, DEFAULT_POINT_BIND};
 use cu_mid360::protocol::{HEADER_LEN, SeqEvent, classify_seq, parse_header};
 use cu_mid360::{
-    Mid360ImuWithStats, Mid360LidarWithStats, Mid360StreamStats, PacketSource, PcapReplaySource,
+    Mid360Imu, Mid360ImuBatch, Mid360ImuBatchSource, Mid360Lidar, Mid360PointBatch,
+    Mid360PointBatchSource, Mid360PointCloud, Mid360StreamStats, PacketSource, PcapReplaySource,
     RxStampKind,
 };
+use cu_sensor_payloads::ImuPayload;
 use cu29::prelude::*;
 
 use crate::capture::{self, PCAP_PATH, facts};
@@ -38,10 +36,10 @@ impl Totals {
     }
 }
 
-/// Drive a `*WithStats` task (`T`, emitting `P`) over the whole capture at
-/// `path`, stepping the mock clock by `step_ns` per cycle, counting `size(p)`
-/// per emitted payload, and flush the final window.
-fn replay<T, P>(path: &str, step_ns: u64, size: impl Fn(&P) -> u64) -> Totals
+/// Drive a batch task (`T`, emitting `P`) over the whole capture at `path`,
+/// stepping the mock clock by `step_ns` per cycle. `size(p)` is a batch's
+/// packets and points. Flushes the final window.
+fn replay<T, P>(path: &str, step_ns: u64, size: impl Fn(&P) -> (u64, u64)) -> Totals
 where
     T: for<'r> CuSrcTask<Resources<'r> = ()>,
     T: for<'m> CuSrcTask<Output<'m> = (CuMsg<P>, CuMsg<Mid360StreamStats>)>,
@@ -53,40 +51,74 @@ where
     let mut task = T::new(Some(&cfg), ()).expect("replay task");
     let (ctx, mock) = CuContext::new_mock_clock();
     let mut t = Totals::default();
+    let mut out = (CuMsg::<P>::default(), CuMsg::<Mid360StreamStats>::default());
     let mut now = 0u64;
-    let mut idle = 0;
-    let cycle = |task: &mut T, t: &mut Totals| {
-        let mut out = (CuMsg::<P>::default(), CuMsg::<Mid360StreamStats>::default());
+    let mut cycle = |t: &mut Totals| {
         task.process(&ctx, &mut out).expect("process");
         t.windows.extend(out.1.payload().copied());
-        out.0.payload().map(&size)
+        let (packets, points) = out.0.payload().map_or((0, 0), &size);
+        t.emitted += packets;
+        t.points += points;
+        packets
     };
-    while idle < 3 {
-        match cycle(&mut task, &mut t) {
-            Some(n) => {
-                t.emitted += 1;
-                t.points += n;
-                idle = 0;
-            }
-            None => idle += 1,
-        }
+    while cycle(&mut t) > 0 {
         now += step_ns;
         mock.set_value(now);
     }
     // Close the last (partial) window.
     mock.set_value(now + 2_000_000_000);
-    cycle(&mut task, &mut t);
+    cycle(&mut t);
     t
 }
 
-/// The lidar task over the capture at the nominal 480 µs per cycle.
+/// The point batch task, 64 packets per cycle at the nominal 480 µs each.
 fn replay_lidar(path: &str) -> Totals {
-    replay::<Mid360LidarWithStats, _>(path, 480_000, |pc| pc.len() as u64)
+    replay::<Mid360PointBatchSource, Mid360PointBatch>(path, 64 * 480_000, |b| {
+        (b.count() as u64, b.point_count() as u64)
+    })
 }
 
-/// The IMU task over the capture at 5 ms per cycle.
+/// The IMU batch task, 64 samples per cycle at 5 ms each.
 fn replay_imu(path: &str) -> Totals {
-    replay::<Mid360ImuWithStats, _>(path, 5_000_000, |_| 1)
+    replay::<Mid360ImuBatchSource, Mid360ImuBatch>(path, 64 * 5_000_000, |b| {
+        (b.count() as u64, b.count() as u64)
+    })
+}
+
+/// Drive a single-packet task over the capture; returns the messages emitted
+/// and the sum of `size(p)`.
+fn replay_plain<T, P>(size: impl Fn(&P) -> usize) -> (usize, usize)
+where
+    T: for<'r> CuSrcTask<Resources<'r> = ()>,
+    T: for<'m> CuSrcTask<Output<'m> = CuMsg<P>>,
+    P: CuMsgPayload,
+{
+    let mut cfg = ComponentConfig::new();
+    cfg.set("replay_pcap", PCAP_PATH.to_string());
+    let mut task = T::new(Some(&cfg), ()).expect("replay task");
+    let (ctx, _mock) = CuContext::new_mock_clock();
+    let mut out = CuMsg::<P>::default();
+    let (mut n, mut total) = (0, 0);
+    loop {
+        task.process(&ctx, &mut out).expect("process");
+        let Some(p) = out.payload() else {
+            return (n, total);
+        };
+        n += 1;
+        total += size(p);
+    }
+}
+
+#[test]
+fn single_packet_tasks_replay_the_whole_capture() {
+    assert_eq!(
+        replay_plain::<Mid360Lidar, Mid360PointCloud>(|pc| pc.len()),
+        (facts::POINT_PACKETS, facts::TOTAL_POINTS)
+    );
+    assert_eq!(
+        replay_plain::<Mid360Imu, ImuPayload>(|_| 1),
+        (facts::IMU_PACKETS, facts::IMU_PACKETS)
+    );
 }
 
 #[test]
@@ -206,75 +238,6 @@ fn udp_cnt_is_a_free_running_u16_per_stream() {
     assert_eq!(n, facts::IMU_PACKETS);
     assert_eq!(ok, n - 1);
     assert_eq!((gaps, other), ((0, 0), 0));
-}
-
-/// Optional: the same checks against a capture outside the repo (read-only).
-#[test]
-fn extra_capture_profile() {
-    let Ok(path) = std::env::var("CU_MID360_EXTRA_PCAP") else {
-        eprintln!("CU_MID360_EXTRA_PCAP unset; skipping");
-        return;
-    };
-    // Headers of every point / IMU datagram, streamed through the crate's reader.
-    let profile = |dst: u16| {
-        let file = std::fs::File::open(&path).expect("open extra capture");
-        let mut reader = cu_mid360::pcap::PcapReader::new(file).expect("valid pcap");
-        let mut headers = Vec::new();
-        while let Some(d) = reader.next_udp(Some(dst)).expect("read") {
-            if d.payload.len() >= HEADER_LEN {
-                headers.push(d.payload[..HEADER_LEN].to_vec());
-            }
-        }
-        udp_cnt_profile(headers.iter().map(Vec::as_slice))
-    };
-    let pts = profile(port(DEFAULT_POINT_BIND));
-    let imu = profile(port(DEFAULT_IMU_BIND));
-    eprintln!("udp_cnt points (n, ok, (gaps, lost), other, wraps, frame_cnt values) = {pts:?}");
-    eprintln!("udp_cnt imu    (n, ok, (gaps, lost), other, wraps, frame_cnt values) = {imu:?}");
-
-    let t = replay_lidar(&path);
-    eprintln!(
-        "lidar replay: emitted {} points {} windows {}",
-        t.emitted,
-        t.points,
-        t.windows.len()
-    );
-    for w in &t.windows {
-        eprintln!(
-            "  pkts {:5} pts {:6} lost {} dup {} reord {} sync {}/{} dot_other {} back {} gap_err {:3} ti {}..{} transit spread {:7} ns (min→median {:7} ns)",
-            w.packets,
-            w.points,
-            w.lost,
-            w.duplicate,
-            w.reordered,
-            w.synced_packets,
-            w.unsynced_packets,
-            w.dot_num_other,
-            w.stamp_backward,
-            w.stamp_gap_errors,
-            w.time_interval_min_ns,
-            w.time_interval_max_ns,
-            w.transit_max_ns - w.transit_min_ns,
-            w.transit_median_ns - w.transit_min_ns,
-        );
-    }
-    let i = replay_imu(&path);
-    eprintln!(
-        "imu replay: emitted {} windows {}",
-        i.emitted,
-        i.windows.len()
-    );
-    for w in &i.windows {
-        eprintln!(
-            "  pkts {:4} lost {} back {} transit spread {:7} ns (min→median {:7} ns)",
-            w.packets,
-            w.lost,
-            w.stamp_backward,
-            w.transit_max_ns - w.transit_min_ns,
-            w.transit_median_ns - w.transit_min_ns,
-        );
-    }
-    assert_eq!(t.sum(|w| w.packets), t.emitted);
 }
 
 // --- batch tasks -------------------------------------------------------------

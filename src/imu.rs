@@ -11,9 +11,9 @@ use crate::control;
 use crate::ingest::{PacketSource, open_source};
 use crate::protocol::{HEADER_LEN, Reject, classify_data, imu_drop_reason, parse_imu};
 use crate::ratelimit::RateLimiter;
-use crate::stats::{Mid360StreamStats, StreamStatsAccumulator};
+use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
-use crate::tracker::{StatsTask, StreamTracker, StreamWatch, WithStats};
+use crate::tracker::{StreamTracker, StreamWatch};
 
 mod batch;
 pub use batch::Mid360ImuBatchSource;
@@ -50,7 +50,7 @@ impl Mid360Imu {
     /// [`new`](CuSrcTask::new) and [`with_source`](Self::with_source).
     ///
     /// `with_stats`: keep a statistics window even when no limit is configured
-    /// (the [`Mid360ImuWithStats`] task publishes it).
+    /// (the batch task publishes it).
     fn from_config(cfg: Mid360Config, source: Box<dyn PacketSource>, with_stats: bool) -> Self {
         let watch = (with_stats || cfg.stats_limits.any()).then(|| {
             StreamWatch::new(StreamStatsAccumulator::new(
@@ -86,7 +86,11 @@ impl Mid360Imu {
         config: Option<&ComponentConfig>,
         source: Box<dyn PacketSource>,
     ) -> CuResult<Self> {
-        <Self as StatsTask>::build(config, Some(source), false)
+        Self::assemble(
+            Mid360Config::imu_from_component(config)?,
+            Some(source),
+            false,
+        )
     }
 }
 
@@ -95,7 +99,7 @@ impl CuSrcTask for Mid360Imu {
     type Output<'m> = output_msg!(ImuPayload);
 
     fn new(config: Option<&ComponentConfig>, _res: Self::Resources<'_>) -> CuResult<Self> {
-        <Self as StatsTask>::build(config, None, false)
+        Self::assemble(Mid360Config::imu_from_component(config)?, None, false)
     }
 
     fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
@@ -110,7 +114,7 @@ impl CuSrcTask for Mid360Imu {
     }
 
     fn process(&mut self, ctx: &CuContext, new_msg: &mut Self::Output<'_>) -> CuResult<()> {
-        self.step(ctx, new_msg).map(|_| ())
+        self.step(ctx, new_msg)
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
@@ -122,42 +126,8 @@ impl CuSrcTask for Mid360Imu {
     }
 }
 
-/// [`Mid360Imu`] with a second output: the IMU stream's watchdog statistics
-/// ([`Mid360StreamStats`]), set once per statistics window and empty otherwise.
-/// See [`WithStats`] for why this is a separate task type.
-pub type Mid360ImuWithStats = WithStats<Mid360Imu>;
-
-impl StatsTask for Mid360Imu {
-    type Payload = ImuPayload;
-
-    /// Build from config, around `source` or (if `None`) the source the config
-    /// names, keeping a statistics window if `with_stats`.
-    fn build(
-        config: Option<&ComponentConfig>,
-        source: Option<Box<dyn PacketSource>>,
-        with_stats: bool,
-    ) -> CuResult<Self> {
-        Self::assemble(
-            Mid360Config::imu_from_component(config)?,
-            source,
-            with_stats,
-        )
-    }
-
-    /// One cycle: receive and convert at most one IMU packet into `new_msg`, and
-    /// return the statistics window if it closed this cycle.
-    fn step(
-        &mut self,
-        ctx: &CuContext,
-        new_msg: &mut CuMsg<Self::Payload>,
-    ) -> CuResult<Option<Mid360StreamStats>> {
-        self.step_one(ctx, new_msg)
-    }
-}
-
 impl Mid360Imu {
-    /// [`StatsTask::build`] for an already-read config (the batch task reads it
-    /// with its own defaults).
+    /// Build around `source` or (if `None`) the source the config names.
     fn assemble(
         cfg: Mid360Config,
         source: Option<Box<dyn PacketSource>>,
@@ -188,11 +158,7 @@ impl Mid360Imu {
         Ok(Self::from_config(cfg, source, with_stats))
     }
 
-    fn step_one(
-        &mut self,
-        ctx: &CuContext,
-        new_msg: &mut CuMsg<ImuPayload>,
-    ) -> CuResult<Option<Mid360StreamStats>> {
+    fn step(&mut self, ctx: &CuContext, new_msg: &mut CuMsg<ImuPayload>) -> CuResult<()> {
         let mut buf = [0u8; 256];
         let (recv, counts) = match self.source.as_mut() {
             Some(src) => {
@@ -203,16 +169,16 @@ impl Mid360Imu {
             }
             None => {
                 new_msg.clear_payload();
-                return Ok(None);
+                return Ok(());
             }
         };
         let now = ctx.now();
-        let closed = self.tracker.poll(ctx, now, counts).stats;
+        self.tracker.poll(ctx, now, counts);
         let dg = match recv {
             Ok(Some(dg)) => dg,
             Ok(None) => {
                 new_msg.clear_payload();
-                return Ok(closed);
+                return Ok(());
             }
             Err(e) => return Err(CuError::new_with_cause("mid360: imu recv", e)),
         };
@@ -233,7 +199,7 @@ impl Mid360Imu {
                 }
                 new_msg.metadata.set_status(reject.status());
                 new_msg.clear_payload();
-                return Ok(closed);
+                return Ok(());
             }
         };
 
@@ -245,7 +211,7 @@ impl Mid360Imu {
             Err(_) => {
                 new_msg.metadata.set_status("parse error");
                 new_msg.clear_payload();
-                return Ok(closed);
+                return Ok(());
             }
         };
 
@@ -255,7 +221,7 @@ impl Mid360Imu {
             sample.gyro_rad_s,
             0.0,
         ));
-        Ok(closed)
+        Ok(())
     }
 }
 
@@ -341,16 +307,14 @@ mod tests {
     }
 
     /// A plain task on a capture ring drops what queued between `start()` and
-    /// its first cycle, and re-baselines the counters (follow-up 2).
+    /// its first cycle, and re-baselines the counters.
     #[test]
     fn plain_task_on_a_capture_ring_discards_on_its_first_cycle() {
         let (mut p, c) = crate::ring::ring(4, 256);
-        let mut task = Mid360ImuWithStats::with_source(
-            None,
-            Box::new(crate::capture::RingSource::with_slots(c, 4)),
-        )
-        .unwrap();
-        let (ctx, mock) = CuContext::new_mock_clock();
+        let mut task =
+            Mid360Imu::with_source(None, Box::new(crate::capture::RingSource::with_slots(c, 4)))
+                .unwrap();
+        let (ctx, _mock) = CuContext::new_mock_clock();
         task.start(&ctx).expect("start");
         let from = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 56400);
         for i in 0..10u16 {
@@ -361,22 +325,25 @@ mod tests {
                 None,
             );
         }
-        let mut out = (
-            CuMsg::<ImuPayload>::default(),
-            CuMsg::<Mid360StreamStats>::default(),
-        );
+        let mut out = CuMsg::<ImuPayload>::default();
         task.process(&ctx, &mut out).unwrap();
         assert!(
-            out.0.payload().is_none(),
+            out.payload().is_none(),
             "nothing from before the first cycle"
         );
         p.push(&imu_packet(500, 2_500_000_000, 1.0), from, None, None);
         task.process(&ctx, &mut out).unwrap();
-        assert!(out.0.payload().is_some(), "what arrived after it");
-        mock.set_value(2_000_000_000);
-        task.process(&ctx, &mut out).unwrap();
-        let s = out.1.payload().expect("window closed");
-        assert_eq!((s.packets, s.lost, s.ring_dropped), (1, 0, 0));
+        assert!(out.payload().is_some(), "what arrived after it");
+        assert_eq!(
+            task.tracker.lost_total(),
+            0,
+            "the discarded gap is not loss"
+        );
+        assert_eq!(
+            task.tracker.capture_last().ring_dropped,
+            6,
+            "only what was lost before the first cycle, taken as the baseline"
+        );
     }
 
     #[test]

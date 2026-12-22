@@ -56,6 +56,7 @@ pub const BREACH_SLOW_LOOP: u32 = 1 << 5;
 
 /// Watchdog limits; every one is off (`false`/`None`) by default.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct StatsLimits {
     /// Every packet is expected to carry a PTP/GPS-synced stamp.
     pub expect_synced: bool,
@@ -78,8 +79,8 @@ impl StatsLimits {
     }
 }
 
-/// One window of stream statistics. Emitted by `Mid360LidarWithStats` /
-/// `Mid360ImuWithStats` as their second output, once per window.
+/// One window of stream statistics. The batch tasks emit it as their
+/// second output, once per window.
 ///
 /// Transit fields are `receive stamp − device stamp` in ns, present only when
 /// receive stamps are (`transit_samples > 0`), and taken from one stamp kind per

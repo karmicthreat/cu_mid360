@@ -215,6 +215,7 @@ impl<'b> Datagram<'b> {
 
 /// What one [`PacketSource::drain`] delivered and what it left behind.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Drained {
     /// Datagrams handed to the sink.
     pub delivered: usize,
@@ -246,6 +247,7 @@ pub(crate) fn drain_by_recv<S: PacketSource + ?Sized>(
 /// [`crate::capture::CaptureSource`] or a buffered replay). All zero for sources that do not buffer. Tasks report the
 /// change since their previous cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CaptureCounts {
     /// Datagrams the capture thread received.
     pub received: u64,
@@ -1302,7 +1304,7 @@ mod tests {
     }
 
     /// A direct socket's `discard_queued` empties the kernel buffer (what a
-    /// batch task calls at start; follow-up 3).
+    /// batch task calls at start).
     #[test]
     fn af_inet_source_discards_what_is_queued() {
         let mut rx = AfInetSource::bind("127.0.0.1:0").expect("bind rx");

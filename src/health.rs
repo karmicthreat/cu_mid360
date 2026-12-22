@@ -122,8 +122,7 @@ impl Mid360Health {
 
     /// On a capture ring (a source reporting
     /// [`ring_slots`](PacketSource::ring_slots)), drop the state frames it
-    /// holds: they are stale. A socket read directly is left as it is, as on
-    /// `main`. The health task reads no capture counters, so there is no
+    /// holds: they are stale. A socket read directly is left as it is. The health task reads no capture counters, so there is no
     /// baseline to take. Returns whether the source is a ring.
     fn discard_queued(&mut self) -> bool {
         match self.source.as_mut() {
@@ -399,8 +398,7 @@ mod tests {
     /// A health task on a capture ring delivers none of the state frames
     /// queued before `start()` or before its first cycle (which here comes
     /// 6 s later: other tasks' bring-up blocked), and its stale watchdog
-    /// stays quiet until its normal timeout, counted from that first cycle
-    /// (follow-up 4).
+    /// stays quiet until its normal timeout, counted from that first cycle.
     #[test]
     fn ring_backed_health_discards_old_state_and_stays_quiet() {
         let (mut p, c) = crate::ring::ring(8, 1024);

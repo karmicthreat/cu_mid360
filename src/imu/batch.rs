@@ -26,8 +26,8 @@ use crate::tracker::{BatchSource, BatchTask, StreamTracker};
 /// lidar stamps (the plain `Mid360Imu` keeps `host_now`). Set
 /// `clock_synced: passthrough` when copper runs on the lidar's PTP master; an
 /// explicit `host_now` gives every sample of a batch the cycle's time. A
-/// different type from `Mid360Imu`, whose output is unchanged; see
-/// [`BatchSource`].
+/// different type from `Mid360Imu`, whose output is unchanged.
+/// Tests and simulation can inject a source with `with_source`.
 ///
 /// ```ron
 /// (id: "imu", type: "cu_mid360::Mid360ImuBatchSource",
@@ -190,8 +190,7 @@ mod tests {
     }
 
     /// Synced samples in an IMU batch are placed by their lidar stamps by
-    /// default (`anchor`, as the point batch), not all at the cycle's time
-    /// (follow-up 1).
+    /// default (`anchor`, as the point batch), not all at the cycle's time.
     #[test]
     fn synced_imu_batch_is_spaced_by_the_lidar_stamps_by_default() {
         assert_spaced_by_lidar_stamps(&synced_imu_batches(None));

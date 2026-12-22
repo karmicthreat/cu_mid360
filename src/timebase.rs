@@ -366,13 +366,6 @@ impl DeviceClock {
         }
     }
 
-    /// Whether unsynced packets use the receive time (so callers know to
-    /// compute it; it costs a wall-clock read per packet).
-    #[must_use]
-    pub fn wants_rx_time(&self) -> bool {
-        self.unsynced_mode == UnsyncedMode::MinOffset
-    }
-
     /// Map one packet's `device_ns` to host [`CuTime`], given the host clock now
     /// (`host_now`) and whether the packet is clock-synced (PTP/GPS). Same as
     /// [`map_with_rx`](Self::map_with_rx) with no receive time.
@@ -622,7 +615,6 @@ mod tests {
             UnsyncedMode::MinOffset,
             MinOffsetFilter::new(1_000_000_000, 0),
         );
-        assert!(c.wants_rx_time());
         // True offset 1_000_000; delays 300, 0, 500 ns.
         assert_eq!(
             c.map_with_rx(10_000, t(0), Some(1_010_300), false),

@@ -2,7 +2,7 @@
 //! it arrives, stamped, and parked in a ring until a copper task drains it.
 //!
 //! [`CaptureSource`] is a [`PacketSource`] whose `recv`/`drain` read a
-//! [`ring`](crate::ring) filled by its own thread. The thread:
+//! ring filled by its own thread. The thread:
 //!
 //! * blocks on the socket (a 50 ms receive timeout lets it notice a stop) and,
 //!   on Linux, reads with nix's safe `recvmmsg` (`MSG_WAITFORONE`, up to 16
@@ -22,9 +22,8 @@
 //!   `capture_cpu` (Linux; default: scheduling unchanged).
 //!
 //! The per-datagram path allocates nothing, takes no lock and logs nothing:
-//! counters are single-writer atomics, the rings are the lock-free
-//! [`crate::ring`]. One exception, outside the per-datagram work: nix's
-//! `recvmmsg` does not reset each message's control-buffer length between
+//! counters are single-writer atomics, the rings are lock-free.
+//! One exception, outside the per-datagram work: nix's `recvmmsg` does not reset each message's control-buffer length between
 //! calls, so after a call in which a datagram carried fewer control messages
 //! (the first datagrams after enabling stamps, or before the first kernel
 //! drop) a later one can come back with `MSG_CTRUNC`; the thread then rebuilds
@@ -223,6 +222,7 @@ impl PacketSource for RingSource {
 
 /// How to start a [`CaptureSource`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct CaptureOptions {
     /// Which stream (ring defaults, slot size, header check).
     pub stream: Stream,
