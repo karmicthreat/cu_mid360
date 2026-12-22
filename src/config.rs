@@ -267,18 +267,30 @@ impl Mid360Config {
                 "mid360: motor_speed and point_rate need auto_configure: true",
             ));
         }
+        let start_streaming = get(c, "start_streaming")?.unwrap_or(false);
+        let (host_ip, lidar_ip) = (get_ip(c, "host_ip")?, get_ip(c, "lidar_ip")?);
+        if auto_configure && host_ip.is_none() {
+            return Err(CuError::from(
+                "mid360: auto_configure needs host_ip, this host's address on the lidar's subnet",
+            ));
+        }
+        if start_streaming && !auto_configure && lidar_ip.is_none() {
+            return Err(CuError::from(
+                "mid360: start_streaming needs lidar_ip, or auto_configure to find the lidar",
+            ));
+        }
         Ok(Self {
             point_bind: get::<String>(c, "point_bind")?
                 .unwrap_or_else(|| DEFAULT_POINT_BIND.to_string()),
             imu_bind: get::<String>(c, "imu_bind")?.unwrap_or_else(|| DEFAULT_IMU_BIND.to_string()),
             state_bind: get::<String>(c, "state_bind")?
                 .unwrap_or_else(|| DEFAULT_STATE_BIND.to_string()),
-            lidar_ip: get_ip(c, "lidar_ip")?,
+            lidar_ip,
             cmd_port: get_in_range(c, "cmd_port", 1..=65_535)?.unwrap_or(DEFAULT_CMD_PORT),
-            host_ip: get_ip(c, "host_ip")?,
+            host_ip,
             host_prefix_len: get_in_range(c, "host_prefix_len", 0..=32)?.unwrap_or(24),
             auto_configure,
-            start_streaming: get(c, "start_streaming")?.unwrap_or(false),
+            start_streaming,
             enable_imu: get(c, "enable_imu")?.unwrap_or(true),
             motor_speed,
             point_rate,
@@ -458,8 +470,28 @@ mod tests {
     }
 
     #[test]
+    fn setting_the_lidar_up_needs_the_addresses() {
+        for (keys, missing) in [
+            (r#""auto_configure": true"#, "needs host_ip"),
+            (r#""start_streaming": true"#, "needs lidar_ip"),
+        ] {
+            let e = Mid360Config::from_component(Some(&ron_config(keys))).expect_err(keys);
+            assert!(e.to_string().contains(missing), "{e}");
+        }
+        for keys in [
+            r#""auto_configure": true, "host_ip": "192.168.1.5""#,
+            r#""start_streaming": true, "lidar_ip": "192.168.1.100""#,
+        ] {
+            assert!(
+                Mid360Config::from_component(Some(&ron_config(keys))).is_ok(),
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
     fn motor_speed_and_point_rate_need_auto_configure() {
-        let keys = r#""motor_speed": "high", "point_rate": 50000"#;
+        let keys = r#""motor_speed": "high", "point_rate": 50000, "host_ip": "192.168.1.5""#;
         let cc = ron_config(&format!(r#"{keys}, "auto_configure": true"#));
         let c = Mid360Config::from_component(Some(&cc)).expect("parse");
         assert_eq!(c.motor_speed, Some(MotorSpeed::High));
@@ -468,7 +500,9 @@ mod tests {
         let e = Mid360Config::from_component(Some(&ron_config(keys))).expect_err("alone");
         assert!(e.to_string().contains("auto_configure"), "{e}");
         for bad in [r#""motor_speed": "fast""#, r#""point_rate": 60000"#] {
-            let cc = ron_config(&format!(r#"{bad}, "auto_configure": true"#));
+            let cc = ron_config(&format!(
+                r#"{bad}, "auto_configure": true, "host_ip": "192.168.1.5""#
+            ));
             assert!(Mid360Config::from_component(Some(&cc)).is_err(), "{bad}");
         }
     }
