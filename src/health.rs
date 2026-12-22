@@ -21,7 +21,7 @@ use crate::capture::Stream;
 use crate::config::Mid360Config;
 use crate::control::parse_frame;
 use crate::ingest::PacketSource;
-use crate::protocol::{StateInfo, parse_state_tlv};
+use crate::protocol::{MotorSpeed, PointRate, StateInfo, parse_state_tlv};
 use crate::ratelimit::RateLimiter;
 use crate::source::{TaskSource, log_events};
 
@@ -78,6 +78,10 @@ pub struct Mid360HealthStatus {
     pub time_offset_ns: i64,
     /// Time-sync discipline source (`0x800C`); 0 = none.
     pub time_sync_type: u8,
+    /// Motor speed (`0x0021`), if the lidar sends it.
+    pub motor_speed: Option<MotorSpeed>,
+    /// Point rate (`0x0029`), if the lidar sends it.
+    pub point_rate: Option<PointRate>,
 }
 
 impl From<StateInfo> for Mid360HealthStatus {
@@ -93,6 +97,8 @@ impl From<StateInfo> for Mid360HealthStatus {
             last_sync_time_ns: s.last_sync_time_ns,
             time_offset_ns: s.time_offset_ns,
             time_sync_type: s.time_sync_type,
+            motor_speed: s.motor_speed,
+            point_rate: s.point_rate,
         }
     }
 }
@@ -303,6 +309,8 @@ mod tests {
             last_sync_time_ns: 42,
             time_offset_ns: -7,
             time_sync_type: 1,
+            motor_speed: Some(MotorSpeed::Low),
+            point_rate: Some(PointRate::P100k),
         };
         let cfg = cu29::bincode::config::standard();
         let bytes = cu29::bincode::encode_to_vec(h, cfg).expect("encode");
@@ -322,6 +330,8 @@ mod tests {
             last_sync_time_ns: 7,
             time_offset_ns: -3,
             time_sync_type: 1,
+            motor_speed: Some(MotorSpeed::Low),
+            point_rate: Some(PointRate::P100k),
         };
         let h = Mid360HealthStatus::from(info);
         assert_eq!(h.work_state, 1);
@@ -330,6 +340,8 @@ mod tests {
         assert_eq!(h.hms_code, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(h.time_offset_ns, -3);
         assert_eq!(h.time_sync_type, 1);
+        assert_eq!(h.motor_speed, info.motor_speed);
+        assert_eq!(h.point_rate, info.point_rate);
     }
 
     #[test]

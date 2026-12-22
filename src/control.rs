@@ -44,7 +44,9 @@ use std::time::{Duration, Instant};
 use crc::{CRC_16_IBM_3740, CRC_32_ISO_HDLC, Crc};
 
 use crate::ingest::is_no_data;
-use crate::protocol::LidarModel;
+use crate::protocol::{
+    KEY_MOTOR_SPEED, KEY_POINT_RATE, LidarModel, MotorSpeed, PointRate, for_each_entry,
+};
 
 const CRC16: Crc<u16> = Crc::<u16>::new(&CRC_16_IBM_3740); // CCITT-FALSE
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC); // IEEE / zlib
@@ -58,6 +60,7 @@ const SENDER_HOST: u8 = 0x00;
 
 const CMD_DISCOVERY: u16 = 0x0000;
 const CMD_PARAM_CONFIG: u16 = 0x0100;
+const CMD_PARAM_QUERY: u16 = 0x0101;
 
 /// State/health-push host-IP config (`0x0005`). Tells the lidar where to push `0x0102` frames.
 const KEY_STATE_HOST_IP: u16 = 0x0005;
@@ -572,6 +575,110 @@ pub fn stop_streaming(lidar_ip: Ipv4Addr, cmd_port: u16, timeout: Duration) -> i
     set_params(lidar_ip, cmd_port, &entries, timeout)
 }
 
+/// Set the motor speed (Mid-360S and Mid-360L). A lidar without the setting
+/// rejects it, which is an error here.
+///
+// Not yet checked against a real lidar; nor are the three functions below.
+pub fn set_motor_speed(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    speed: MotorSpeed,
+    timeout: Duration,
+) -> io::Result<Applied> {
+    let entries: [(u16, &[u8]); 1] = [(KEY_MOTOR_SPEED, &[speed.to_wire()])];
+    set_params(lidar_ip, cmd_port, &entries, timeout)
+}
+
+/// Set the point rate (Mid-360L). A lidar without the setting rejects it, which
+/// is an error here.
+pub fn set_point_rate(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    rate: PointRate,
+    timeout: Duration,
+) -> io::Result<Applied> {
+    let entries: [(u16, &[u8]); 1] = [(KEY_POINT_RATE, &[rate.to_wire()])];
+    set_params(lidar_ip, cmd_port, &entries, timeout)
+}
+
+/// Ask the lidar for its motor speed.
+pub fn query_motor_speed(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    timeout: Duration,
+) -> io::Result<MotorSpeed> {
+    query_u8(
+        lidar_ip,
+        cmd_port,
+        KEY_MOTOR_SPEED,
+        timeout,
+        MotorSpeed::from_wire,
+    )
+}
+
+/// Ask the lidar for its point rate.
+pub fn query_point_rate(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    timeout: Duration,
+) -> io::Result<PointRate> {
+    query_u8(
+        lidar_ip,
+        cmd_port,
+        KEY_POINT_RATE,
+        timeout,
+        PointRate::from_wire,
+    )
+}
+
+/// Read one single-byte parameter (`0x0101`).
+fn query_u8<T>(
+    lidar_ip: Ipv4Addr,
+    cmd_port: u16,
+    key: u16,
+    timeout: Duration,
+    from_wire: fn(u8) -> Option<T>,
+) -> io::Result<T> {
+    let request = query_payload(key);
+    command(
+        lidar_ip,
+        cmd_port,
+        CMD_PARAM_QUERY,
+        &request,
+        timeout,
+        |reply| {
+            let v = parse_query_reply(reply, key)?;
+            from_wire(v)
+                .ok_or_else(|| io::Error::other(format!("unknown value {v} for key 0x{key:04X}")))
+        },
+    )
+}
+
+/// A query for one key: `key_num: u16, reserved: u16, key: u16`.
+fn query_payload(key: u16) -> [u8; 6] {
+    let [k0, k1] = key.to_le_bytes();
+    [1, 0, 0, 0, k0, k1]
+}
+
+/// The single-byte value of `key` in a query reply: `ret_code: u8, key_num: u16`,
+/// then the entries.
+fn parse_query_reply(payload: &[u8], key: u16) -> io::Result<u8> {
+    let &[code, n0, n1, ..] = payload else {
+        return Err(io::Error::other("truncated reply"));
+    };
+    if code != RET_SUCCESS {
+        return Err(rejected(code, key));
+    }
+    let mut value = None;
+    for_each_entry(payload, 3, u16::from_le_bytes([n0, n1]), |k, v| {
+        if let (true, &[v]) = (k == key, v) {
+            value = Some(v);
+        }
+    })
+    .map_err(io::Error::other)?;
+    value.ok_or_else(|| io::Error::other(format!("the reply has no key 0x{key:04X}")))
+}
+
 /// What [`configure`] does.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -824,6 +931,74 @@ mod tests {
         let took = t.elapsed();
         assert!(took >= Duration::from_millis(395), "{took:?}");
         assert!(took < Duration::from_millis(500), "{took:?}");
+    }
+
+    #[test]
+    fn motor_speed_and_point_rate_payloads() {
+        for (key, value, hex) in [
+            (
+                KEY_MOTOR_SPEED,
+                MotorSpeed::High.to_wire(),
+                "010000002100010002",
+            ),
+            (
+                KEY_POINT_RATE,
+                PointRate::P50k.to_wire(),
+                "010000002900010001",
+            ),
+        ] {
+            assert_eq!(build_param_payload(&[(key, &[value])]), unhex(hex));
+        }
+        assert_eq!(query_payload(KEY_POINT_RATE), *unhex("010000002900"));
+    }
+
+    #[test]
+    fn query_replies() {
+        let parse = |hex: &str| parse_query_reply(&unhex(hex), KEY_POINT_RATE);
+        assert_eq!(parse("0001002900010002").unwrap(), 2);
+        // Another key first.
+        assert_eq!(parse("00020021000100012900010000").unwrap(), 0);
+        let e = parse("20010029000000").unwrap_err().to_string();
+        assert!(e.contains("not supported"), "{e}");
+        // Truncated, cut off within an entry, without the key, wrong width.
+        for bad in [
+            "",
+            "0001",
+            "00010029000100",
+            "0001002100010001",
+            "000100290002000000",
+        ] {
+            assert!(parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_setting_is_sent_and_read_back() {
+        with_lidar(
+            |sock| {
+                let mut buf = [0u8; 1500];
+                let mut rate = 0;
+                for _ in 0..2 {
+                    let (n, from) = sock.recv_from(&mut buf).unwrap();
+                    let f = parse_frame(&buf[..n]).unwrap();
+                    let reply = if f.cmd_id == CMD_PARAM_CONFIG {
+                        rate = f.payload[8];
+                        vec![0, 0, 0]
+                    } else {
+                        vec![0, 1, 0, 0x29, 0, 1, 0, rate]
+                    };
+                    let ack = build_frame(f.seq, f.cmd_id, TYPE_ACK, &reply);
+                    sock.send_to(&ack, from).unwrap();
+                }
+            },
+            |port| {
+                let t = Duration::from_secs(5);
+                let set = set_point_rate(LOCALHOST, port, PointRate::P100k, t);
+                assert_eq!(set.unwrap(), Applied::Now);
+                let got = query_point_rate(LOCALHOST, port, t);
+                assert_eq!(got.unwrap(), PointRate::P100k);
+            },
+        );
     }
 
     #[test]

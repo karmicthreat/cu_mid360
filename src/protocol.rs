@@ -97,6 +97,100 @@ impl std::fmt::Display for LidarModel {
     }
 }
 
+/// Key of the motor speed: a `u8`, in a command, a query and the state push.
+pub(crate) const KEY_MOTOR_SPEED: u16 = 0x0021;
+/// Key of the point rate: a `u8`, as [`KEY_MOTOR_SPEED`].
+pub(crate) const KEY_POINT_RATE: u16 = 0x0029;
+
+/// How fast the lidar's motor turns (Mid-360S and Mid-360L; the Mid-360 has no
+/// such setting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode),
+    serde(rename_all = "snake_case")
+)]
+pub enum MotorSpeed {
+    Normal,
+    /// Livox's documents disagree on whether the Mid-360L has it.
+    Low,
+    /// Mid-360L only.
+    High,
+}
+
+impl MotorSpeed {
+    pub(crate) const fn to_wire(self) -> u8 {
+        match self {
+            Self::Normal => 0,
+            Self::Low => 1,
+            Self::High => 2,
+        }
+    }
+
+    pub(crate) const fn from_wire(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Low),
+            2 => Some(Self::High),
+            _ => None,
+        }
+    }
+}
+
+/// How many points per second the lidar measures (Mid-360L only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
+)]
+pub enum PointRate {
+    /// 50,000 points/s.
+    P50k,
+    /// 80,000 points/s.
+    P80k,
+    /// 100,000 points/s.
+    P100k,
+}
+
+impl PointRate {
+    /// The rate of exactly `n` points per second, if the lidar has it.
+    #[must_use]
+    pub const fn from_points_per_second(n: u32) -> Option<Self> {
+        match n {
+            50_000 => Some(Self::P50k),
+            80_000 => Some(Self::P80k),
+            100_000 => Some(Self::P100k),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn points_per_second(self) -> u32 {
+        match self {
+            Self::P50k => 50_000,
+            Self::P80k => 80_000,
+            Self::P100k => 100_000,
+        }
+    }
+
+    pub(crate) const fn to_wire(self) -> u8 {
+        match self {
+            Self::P80k => 0,
+            Self::P50k => 1,
+            Self::P100k => 2,
+        }
+    }
+
+    pub(crate) const fn from_wire(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::P80k),
+            1 => Some(Self::P50k),
+            2 => Some(Self::P100k),
+            _ => None,
+        }
+    }
+}
+
 /// `data_type` field — what the `data[]` segment contains.
 // `serde::Serialize` is required because cu29's log macros structurally
 // capture their interpolated arguments (e.g. `warning!("… {:?}", data_type)`).
@@ -622,6 +716,10 @@ pub struct StateInfo {
     pub time_offset_ns: i64,
     /// Key `0x800C`: 0 = none, else PTP/GPS discipline source.
     pub time_sync_type: u8,
+    /// Key `0x0021`; `None` if the lidar does not send it.
+    pub motor_speed: Option<MotorSpeed>,
+    /// Key `0x0029`; `None` if the lidar does not send it.
+    pub point_rate: Option<PointRate>,
 }
 
 /// Parse a `0x0102` state-push payload (the body of a control frame, **after**
@@ -643,28 +741,8 @@ pub fn parse_state_tlv(payload: &[u8]) -> Result<StateInfo, ParseError> {
     }
     let key_num = u16::from_le_bytes([payload[0], payload[1]]);
     let mut info = StateInfo::default();
-    let mut off = STATE_TLV_HEADER_LEN;
-
-    for _ in 0..key_num {
-        // Each entry needs at least its 4-byte {key,len} head.
-        if off + 4 > payload.len() {
-            return Err(ParseError::TooShort {
-                got: payload.len(),
-                need: off + 4,
-            });
-        }
-        let key = u16::from_le_bytes([payload[off], payload[off + 1]]);
-        let len = u16::from_le_bytes([payload[off + 2], payload[off + 3]]) as usize;
-        let vstart = off + 4;
-        let vend = vstart + len;
-        if vend > payload.len() {
-            return Err(ParseError::TooShort {
-                got: payload.len(),
-                need: vend,
-            });
-        }
-        let val = &payload[vstart..vend];
-        match (key, len) {
+    for_each_entry(payload, STATE_TLV_HEADER_LEN, key_num, |key, val| {
+        match (key, val.len()) {
             (KEY_WORK_STATE, 1) => info.work_state = val[0],
             (KEY_CORE_TEMP, 4) => {
                 info.core_temp_centideg = i32::from_le_bytes([val[0], val[1], val[2], val[3]]);
@@ -682,12 +760,36 @@ pub fn parse_state_tlv(payload: &[u8]) -> Result<StateInfo, ParseError> {
             (KEY_LAST_SYNC_TIME, 8) => info.last_sync_time_ns = u64_le(val),
             (KEY_TIME_OFFSET, 8) => info.time_offset_ns = u64_le(val) as i64,
             (KEY_TIME_SYNC_TYPE, 1) => info.time_sync_type = val[0],
+            (KEY_MOTOR_SPEED, 1) => info.motor_speed = MotorSpeed::from_wire(val[0]),
+            (KEY_POINT_RATE, 1) => info.point_rate = PointRate::from_wire(val[0]),
             // Unknown key, or a known key with an unexpected width: skip it.
             _ => {}
         }
-        off = vend;
-    }
+    })?;
     Ok(info)
+}
+
+/// Call `f(key, value)` for each of the `key_num` entries `{key: u16, len: u16,
+/// value[len]}` in `payload` from offset `off`. An entry that runs past the end
+/// is a [`ParseError::TooShort`].
+pub(crate) fn for_each_entry(
+    payload: &[u8],
+    mut off: usize,
+    key_num: u16,
+    mut f: impl FnMut(u16, &[u8]),
+) -> Result<(), ParseError> {
+    let too_short = |need| ParseError::TooShort {
+        got: payload.len(),
+        need,
+    };
+    for _ in 0..key_num {
+        let head = payload.get(off..off + 4).ok_or(too_short(off + 4))?;
+        let end = off + 4 + usize::from(u16::from_le_bytes([head[2], head[3]]));
+        let value = payload.get(off + 4..end).ok_or(too_short(end))?;
+        f(u16::from_le_bytes([head[0], head[1]]), value);
+        off = end;
+    }
+    Ok(())
 }
 
 /// Read a little-endian `u64` from the first 8 bytes of `v` (caller guarantees
@@ -762,6 +864,38 @@ mod tests {
             }
         }
         assert_eq!(LidarModel::from_device_type(1), None, "Mid-40");
+    }
+
+    #[test]
+    fn motor_speed_and_point_rate_codes() {
+        for (code, speed) in [
+            (0, MotorSpeed::Normal),
+            (1, MotorSpeed::Low),
+            (2, MotorSpeed::High),
+        ] {
+            assert_eq!(speed.to_wire(), code);
+            assert_eq!(MotorSpeed::from_wire(code), Some(speed));
+        }
+        for (code, n) in [(0, 80_000), (1, 50_000), (2, 100_000)] {
+            let rate = PointRate::from_points_per_second(n).expect("a rate");
+            assert_eq!((rate.to_wire(), rate.points_per_second()), (code, n));
+            assert_eq!(PointRate::from_wire(code), Some(rate));
+        }
+        assert_eq!(MotorSpeed::from_wire(3), None);
+        assert_eq!(PointRate::from_wire(3), None);
+        assert_eq!(PointRate::from_points_per_second(200_000), None);
+    }
+
+    #[test]
+    fn state_push_with_and_without_motor_speed_and_point_rate() {
+        let base = (KEY_WORK_STATE, vec![1u8]);
+        let info = parse_state_tlv(&state_payload(std::slice::from_ref(&base))).unwrap();
+        assert_eq!((info.motor_speed, info.point_rate), (None, None));
+        let entries = [base, (KEY_MOTOR_SPEED, vec![2]), (KEY_POINT_RATE, vec![1])];
+        let info = parse_state_tlv(&state_payload(&entries)).unwrap();
+        assert_eq!(info.motor_speed, Some(MotorSpeed::High));
+        assert_eq!(info.point_rate, Some(PointRate::P50k));
+        assert_eq!(info.work_state, 1);
     }
 
     /// The Mid-360L sends 96 points per packet at 50,000, 80,000 or 100,000

@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capture::Stream;
 use crate::ingest::RxTimestamping;
+use crate::protocol::{MotorSpeed, PointRate};
 use crate::stats::{DEFAULT_STAMP_GAP_TOLERANCE_NS, DEFAULT_WINDOW_NS, StatsLimits};
 use crate::timebase::{
     DEFAULT_MIN_OFFSET_DRIFT_PPM, DEFAULT_MIN_OFFSET_WINDOW_NS, DEFAULT_RX_MAX_AGE_NS, DeviceClock,
@@ -49,6 +50,12 @@ pub struct Mid360Config {
     pub start_streaming: bool,
     /// Whether to request IMU data when configuring/starting.
     pub enable_imu: bool,
+    /// `motor_speed`: `normal` | `low` | `high` (Mid-360S and Mid-360L). Sent
+    /// once on `start()`; needs `auto_configure`. Unset: left as it is.
+    pub motor_speed: Option<MotorSpeed>,
+    /// `point_rate`: 50000, 80000 or 100000 points per second (Mid-360L). As
+    /// `motor_speed`.
+    pub point_rate: Option<PointRate>,
 
     // --- timing / watchdog / record-replay (all default to today's behaviour) ---
     /// `rx_timestamping`: `off` | `software` | `hardware` (Linux only).
@@ -244,6 +251,22 @@ impl Mid360Config {
         } else {
             RxTimestamping::Off
         };
+        let auto_configure = get(c, "auto_configure")?.unwrap_or(false);
+        let motor_speed = get_enum(c, "motor_speed")?;
+        let point_rate = get::<u32>(c, "point_rate")?
+            .map(|n| {
+                PointRate::from_points_per_second(n).ok_or_else(|| {
+                    CuError::from(format!(
+                        "mid360: point_rate = {n}; expected 50000, 80000 or 100000"
+                    ))
+                })
+            })
+            .transpose()?;
+        if !auto_configure && (motor_speed.is_some() || point_rate.is_some()) {
+            return Err(CuError::from(
+                "mid360: motor_speed and point_rate need auto_configure: true",
+            ));
+        }
         Ok(Self {
             point_bind: get::<String>(c, "point_bind")?
                 .unwrap_or_else(|| DEFAULT_POINT_BIND.to_string()),
@@ -254,9 +277,11 @@ impl Mid360Config {
             cmd_port: get_in_range(c, "cmd_port", 1..=65_535)?.unwrap_or(DEFAULT_CMD_PORT),
             host_ip: get_ip(c, "host_ip")?,
             host_prefix_len: get_in_range(c, "host_prefix_len", 0..=32)?.unwrap_or(24),
-            auto_configure: get(c, "auto_configure")?.unwrap_or(false),
+            auto_configure,
             start_streaming: get(c, "start_streaming")?.unwrap_or(false),
             enable_imu: get(c, "enable_imu")?.unwrap_or(true),
+            motor_speed,
+            point_rate,
             rx_timestamping: get_enum(c, "rx_timestamping")?.unwrap_or(rx_default),
             rx_hardware_is_copper_time: get(c, "rx_hardware_is_copper_time")?.unwrap_or(false),
             clock_synced: get_enum(c, "clock_synced")?.unwrap_or(synced_default),
@@ -429,6 +454,22 @@ mod tests {
             cc.set(key, value.clone());
             let e = Mid360Config::from_component(Some(&cc)).expect_err(key);
             assert!(e.to_string().contains(key), "{key} = {value:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn motor_speed_and_point_rate_need_auto_configure() {
+        let keys = r#""motor_speed": "high", "point_rate": 50000"#;
+        let cc = ron_config(&format!(r#"{keys}, "auto_configure": true"#));
+        let c = Mid360Config::from_component(Some(&cc)).expect("parse");
+        assert_eq!(c.motor_speed, Some(MotorSpeed::High));
+        assert_eq!(c.point_rate, Some(PointRate::P50k));
+
+        let e = Mid360Config::from_component(Some(&ron_config(keys))).expect_err("alone");
+        assert!(e.to_string().contains("auto_configure"), "{e}");
+        for bad in [r#""motor_speed": "fast""#, r#""point_rate": 60000"#] {
+            let cc = ron_config(&format!(r#"{bad}, "auto_configure": true"#));
+            assert!(Mid360Config::from_component(Some(&cc)).is_err(), "{bad}");
         }
     }
 

@@ -42,6 +42,12 @@ fn print_state(info: &StateInfo) {
         info.lidar_diag_status,
         info.hms_code,
     );
+    if let Some(speed) = info.motor_speed {
+        println!("  motor speed: {speed:?}");
+    }
+    if let Some(rate) = info.point_rate {
+        println!("  point rate: {} points/s", rate.points_per_second());
+    }
     println!(
         "  time:  sync_type={} ({}) local={}ns last_sync={}ns offset={}ns",
         info.time_sync_type,

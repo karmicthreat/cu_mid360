@@ -260,7 +260,10 @@ impl Mid360Lidar {
             // Passive listener, or a replay/scripted source: no control frames.
         } else if self.cfg.auto_configure {
             match self.provision(timeout) {
-                Ok(ip) => self.source.pin(ip),
+                Ok(ip) => {
+                    self.source.pin(ip);
+                    self.apply_settings(ctx, ip, timeout);
+                }
                 Err(e) => error!(
                     ctx,
                     "mid360: auto-configure failed (continuing): {}",
@@ -278,6 +281,32 @@ impl Mid360Lidar {
                 Err(e) => warning!(
                     ctx,
                     "mid360: start-streaming failed (continuing): {}",
+                    e.to_string()
+                ),
+            }
+        }
+    }
+
+    /// Send the configured motor speed and point rate, each on its own. A model
+    /// without the setting rejects it: that is logged, and the lidar runs on.
+    fn apply_settings(&self, ctx: &CuContext, ip: Ipv4Addr, timeout: Duration) {
+        let port = self.cfg.cmd_port;
+        let speed = self
+            .cfg
+            .motor_speed
+            .map(|v| control::set_motor_speed(ip, port, v, timeout));
+        let rate = self
+            .cfg
+            .point_rate
+            .map(|v| control::set_point_rate(ip, port, v, timeout));
+        for (what, sent) in [("motor_speed", speed), ("point_rate", rate)] {
+            match sent {
+                None => {}
+                Some(Ok(applied)) => warn_if_reboot_needed(what, applied),
+                Some(Err(e)) => warning!(
+                    ctx,
+                    "mid360 lidar: {} not set (continuing): {}",
+                    what,
                     e.to_string()
                 ),
             }
@@ -942,45 +971,74 @@ mod tests {
         Mid360Lidar::assemble(cfg, None, false).unwrap()
     }
 
-    /// A lidar on loopback that accepts every command, and the work modes it
-    /// was given.
-    fn fake_lidar() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+    type Settings = std::sync::Arc<std::sync::Mutex<Vec<(u16, u8)>>>;
+
+    /// A lidar on loopback, like a Mid-360: it accepts every command but the
+    /// motor speed and point rate. Also the single-byte settings it was sent.
+    fn fake_lidar() -> (u16, Settings) {
         let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind lidar");
         sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let port = sock.local_addr().unwrap().port();
-        let modes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = modes.clone();
+        let settings = Settings::default();
+        let seen = settings.clone();
         std::thread::spawn(move || {
             let mut buf = [0u8; 1500];
             while let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let f = control::parse_frame(&buf[..n]).expect("a valid command");
                 // {key, len, value} entries after key_num and reserved.
                 let mut p = &f.payload[4..];
+                let mut reply = [0, 0, 0];
                 while p.len() >= 4 {
                     let len = usize::from(u16::from_le_bytes([p[2], p[3]]));
-                    if p[..2] == [0x1A, 0x00] {
-                        seen.lock().unwrap().push(p[4]);
+                    let key = u16::from_le_bytes([p[0], p[1]]);
+                    if len == 1 {
+                        seen.lock().unwrap().push((key, p[4]));
+                    }
+                    if matches!(key, 0x21 | 0x29) {
+                        reply = [0x20, p[0], p[1]];
                     }
                     p = &p[4 + len..];
                 }
-                let ack = control::build_frame(f.seq, f.cmd_id, 1, &[0, 0, 0]);
+                let ack = control::build_frame(f.seq, f.cmd_id, 1, &reply);
                 sock.send_to(&ack, from).expect("ack");
             }
         });
-        (port, modes)
+        (port, settings)
     }
 
     #[test]
     fn stop_idles_only_a_lidar_this_task_started() {
         let (ctx, _mock) = CuContext::new_mock_clock();
         for (start_streaming, want) in [(true, vec![1, 2, 1]), (false, vec![])] {
-            let (port, modes) = fake_lidar();
+            let (port, settings) = fake_lidar();
             let mut task = owner(start_streaming, port);
             task.start(&ctx).unwrap();
             task.stop(&ctx).unwrap();
             task.start(&ctx).unwrap();
-            assert_eq!(*modes.lock().unwrap(), want, "work modes sent");
+            let settings = settings.lock().unwrap();
+            let modes: Vec<u8> = settings
+                .iter()
+                .filter(|(key, _)| *key == 0x1A)
+                .map(|(_, mode)| *mode)
+                .collect();
+            assert_eq!(modes, want, "work modes sent");
         }
+    }
+
+    #[test]
+    fn motor_speed_and_point_rate_follow_the_start_and_may_be_rejected() {
+        let (port, settings) = fake_lidar();
+        let mut task = owner(true, port);
+        task.cfg.motor_speed = Some(crate::protocol::MotorSpeed::High);
+        task.cfg.point_rate = Some(crate::protocol::PointRate::P50k);
+        let (ctx, _mock) = CuContext::new_mock_clock();
+        task.start(&ctx).expect("a rejected setting is not fatal");
+        let want = [(0x1A, 1), (0x1C, 1), (0x21, 2), (0x29, 1)];
+        assert_eq!(*settings.lock().unwrap(), want);
+        // Recovery from a stall leaves them alone.
+        settings.lock().unwrap().clear();
+        task.provision(Duration::from_secs(5)).expect("recovered");
+        assert_eq!(*settings.lock().unwrap(), want[..2]);
     }
 
     #[test]

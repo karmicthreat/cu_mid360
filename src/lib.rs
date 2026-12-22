@@ -93,13 +93,14 @@ pub mod timebase;
 pub use capture::{CaptureOptions, CaptureSource, Stream};
 pub use control::{
     Applied, ConfigureOptions, DiscoveredLidar, HostEndpoints, configure, discover_one,
-    set_host_destination, start_streaming, stop_streaming,
+    query_motor_speed, query_point_rate, set_host_destination, set_motor_speed, set_point_rate,
+    start_streaming, stop_streaming,
 };
 pub use ingest::{
     AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,
     RecordingSource, RxStamp, RxStampKind, RxTimestamping, ScriptedSource, SourceEvent,
 };
-pub use protocol::{LidarModel, StateInfo};
+pub use protocol::{LidarModel, MotorSpeed, PointRate, StateInfo};
 pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
 pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};
 
