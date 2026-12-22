@@ -19,7 +19,7 @@ use crate::protocol::{
     CartesianHighPoint, HEADER_LEN, Reject, cartesian_high_points, classify_data, point_drop_reason,
 };
 use crate::ratelimit::RateLimiter;
-use crate::source::{TaskSource, log_events, parse_ip};
+use crate::source::{TaskSource, log_events};
 use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
 use crate::tracker::{StreamTracker, StreamWatch};
@@ -152,7 +152,6 @@ impl Mid360Lidar {
         batch: bool,
     ) -> CuResult<Self> {
         let source = TaskSource::new(&cfg, Stream::Points, source)?;
-        let known_lidar_ip = parse_ip(cfg.lidar_ip.as_deref());
         let wants_control = cfg.auto_configure || cfg.start_streaming;
         let owns_device = wants_control && source.is_live();
         if wants_control && !owns_device {
@@ -162,12 +161,12 @@ impl Mid360Lidar {
         }
         Ok(Self {
             tracker: Self::new_tracker(&cfg, source.is_live(), batch),
+            known_lidar_ip: cfg.lidar_ip,
             cfg,
             source,
             batch,
             owns_device,
             dtype_rl: RateLimiter::warn_default(),
-            known_lidar_ip,
             last_point_at: None,
             stall_rl: RateLimiter::new(CuDuration::from_nanos(STALL_RETRY_NANOS)),
         })
@@ -210,13 +209,10 @@ impl Mid360Lidar {
     /// a later self-heal can re-provision without re-discovering. `timeout` is the
     /// per-command budget (long for `start()`, short for the self-heal path).
     fn provision(&mut self, timeout: Duration) -> std::io::Result<Ipv4Addr> {
-        let host_ip: Ipv4Addr = self
+        let host_ip = self
             .cfg
             .host_ip
-            .as_deref()
-            .ok_or_else(|| std::io::Error::other("auto_configure requires host_ip"))?
-            .parse()
-            .map_err(|_| std::io::Error::other("invalid host_ip"))?;
+            .ok_or_else(|| std::io::Error::other("auto_configure requires host_ip"))?;
         let point_port = parse_bind(&self.cfg.point_bind)?.port();
         let imu_port = parse_bind(&self.cfg.imu_bind)?.port();
         let state_port = parse_bind(&self.cfg.state_bind)?.port();
@@ -271,10 +267,7 @@ impl Mid360Lidar {
             }
         } else if self.cfg.start_streaming {
             let Some(ip) = self.known_lidar_ip else {
-                warning!(
-                    ctx,
-                    "mid360: start_streaming set but no/invalid lidar_ip; skipping"
-                );
+                warning!(ctx, "mid360: start_streaming set but no lidar_ip; skipping");
                 return;
             };
             self.source.pin(ip);
@@ -911,8 +904,8 @@ mod tests {
         let cfg = Mid360Config {
             auto_configure: true,
             start_streaming: true,
-            host_ip: Some("192.0.2.1".to_string()),
-            lidar_ip: Some("192.0.2.3".to_string()),
+            host_ip: Some(Ipv4Addr::new(192, 0, 2, 1)),
+            lidar_ip: Some(Ipv4Addr::new(192, 0, 2, 3)),
             ..Mid360Config::from_component(None).unwrap()
         };
         let mut task =
@@ -930,8 +923,8 @@ mod tests {
             point_bind: "127.0.0.1:0".to_string(),
             auto_configure: true,
             start_streaming,
-            host_ip: Some("127.0.0.1".to_string()),
-            lidar_ip: Some("127.0.0.1".to_string()),
+            host_ip: Some(Ipv4Addr::new(127, 0, 0, 1)),
+            lidar_ip: Some(Ipv4Addr::new(127, 0, 0, 1)),
             cmd_port,
             ..Mid360Config::from_component(None).unwrap()
         };

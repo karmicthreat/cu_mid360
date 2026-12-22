@@ -49,7 +49,7 @@ impl TaskSource {
                 Some(open_source(cfg, self.stream).map_err(|e| {
                     CuError::new_with_cause(&format!("mid360: open {who} source"), e)
                 })?);
-            if let Some(ip) = parse_ip(cfg.lidar_ip.as_deref()) {
+            if let Some(ip) = cfg.lidar_ip {
                 self.pin(ip);
             }
         }
@@ -218,11 +218,6 @@ fn log_effective_rcvbuf(socket: &UdpSocket, who: &str) {
     } else {
         debug!("mid360 {}: SO_RCVBUF effective {} bytes", who, eff);
     }
-}
-
-/// An IPv4 address from the config (`None` if unset or invalid).
-pub(crate) fn parse_ip(s: Option<&str>) -> Option<Ipv4Addr> {
-    s.and_then(|s| s.parse().ok())
 }
 
 #[cfg(test)]

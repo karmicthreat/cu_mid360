@@ -24,7 +24,6 @@ use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -131,6 +130,11 @@ impl RxStamp {
 
 /// Receive-timestamping mode for [`AfInetSource`] (config key `rx_timestamping`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum RxTimestamping {
     /// No receive stamps (default; today's behaviour).
     #[default]
@@ -142,32 +146,6 @@ pub enum RxTimestamping {
     /// falls back to the software stamp when none arrives
     /// ([`SourceEvent::NoHardwareStamps`]).
     Hardware,
-}
-
-impl RxTimestamping {
-    /// The config spelling (for logs).
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Software => "software",
-            Self::Hardware => "hardware",
-        }
-    }
-}
-
-impl FromStr for RxTimestamping {
-    /// The accepted spellings.
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "off" => Ok(Self::Off),
-            "software" => Ok(Self::Software),
-            "hardware" => Ok(Self::Hardware),
-            _ => Err("off | software | hardware"),
-        }
-    }
 }
 
 /// A borrowed view of one received datagram. `'b` is the lifetime of the
@@ -1374,18 +1352,6 @@ mod tests {
             .expect("recv ok")
             .expect("a datagram arrived");
         assert_eq!(dg.data, b"hello");
-    }
-
-    #[test]
-    fn rx_timestamping_parses_config_spellings() {
-        assert_eq!("off".parse(), Ok(RxTimestamping::Off));
-        assert_eq!("software".parse(), Ok(RxTimestamping::Software));
-        assert_eq!("hardware".parse(), Ok(RxTimestamping::Hardware));
-        assert_eq!(
-            "HW".parse::<RxTimestamping>(),
-            Err("off | software | hardware")
-        );
-        assert_eq!(RxTimestamping::default(), RxTimestamping::Off);
     }
 
     /// Send `payload` to `rx` until it arrives — on Linux, until it arrives

@@ -1,10 +1,11 @@
 //! Driver configuration, read from a task's RON `config` block.
 
-use std::net::SocketAddr;
-use std::str::FromStr;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
 
 use cu29::config::{ConfigError, Value};
 use cu29::prelude::*;
+use serde::de::DeserializeOwned;
 
 use crate::capture::Stream;
 use crate::ingest::RxTimestamping;
@@ -30,12 +31,12 @@ pub struct Mid360Config {
     pub state_bind: String,
     /// LiDAR IP (e.g. "192.168.1.3"). If unset and `auto_configure` is on, the
     /// lidar is found via broadcast discovery.
-    pub lidar_ip: Option<String>,
+    pub lidar_ip: Option<Ipv4Addr>,
     /// LiDAR command port for control frames.
     pub cmd_port: u16,
     /// This host's IP on the lidar's subnet — where the lidar should send data.
     /// Required for `auto_configure`.
-    pub host_ip: Option<String>,
+    pub host_ip: Option<Ipv4Addr>,
     /// CIDR prefix length of the lidar's subnet (the Mid-360 ships on a /24).
     /// Used to form the subnet-directed discovery broadcast on a multi-homed host.
     pub host_prefix_len: u8,
@@ -128,16 +129,45 @@ where
     })
 }
 
-/// Read an optional enumerated string key through its `FromStr` (whose error is
-/// the accepted spellings), naming the key in the error.
-fn get_enum<T: FromStr<Err = &'static str>>(
+/// Read an optional key through serde: one of the enums, by its name in snake
+/// case. The error names the key and the accepted values.
+fn get_enum<T: DeserializeOwned>(
     config: Option<&ComponentConfig>,
     key: &str,
 ) -> CuResult<Option<T>> {
+    match config {
+        Some(c) => c
+            .get_value(key)
+            .map_err(|e| CuError::from(format!("mid360: {key}: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// Read an optional whole number within `range`.
+fn get_in_range<T: TryFrom<u64>>(
+    config: Option<&ComponentConfig>,
+    key: &str,
+    range: RangeInclusive<u64>,
+) -> CuResult<Option<T>> {
+    let Some(v) = get::<u64>(config, key)? else {
+        return Ok(None);
+    };
+    match T::try_from(v) {
+        Ok(n) if range.contains(&v) => Ok(Some(n)),
+        _ => Err(CuError::from(format!(
+            "mid360: {key} = {v}; expected {} to {}",
+            range.start(),
+            range.end()
+        ))),
+    }
+}
+
+/// Read an optional IPv4 address.
+fn get_ip(config: Option<&ComponentConfig>, key: &str) -> CuResult<Option<Ipv4Addr>> {
     get::<String>(config, key)?
         .map(|v| {
-            v.parse().map_err(|accepted| {
-                CuError::from(format!("mid360: {key} = {v:?}; expected {accepted}"))
+            v.parse().map_err(|_| {
+                CuError::from(format!("mid360: {key} = {v:?}; expected an IPv4 address"))
             })
         })
         .transpose()
@@ -214,25 +244,16 @@ impl Mid360Config {
         } else {
             RxTimestamping::Off
         };
-        let capture_priority = match get::<u32>(c, "capture_priority")? {
-            Some(p @ 1..=99) => Some(p as u8),
-            Some(p) => {
-                return Err(CuError::from(format!(
-                    "mid360: capture_priority = {p}; expected 1..=99"
-                )));
-            }
-            None => None,
-        };
         Ok(Self {
             point_bind: get::<String>(c, "point_bind")?
                 .unwrap_or_else(|| DEFAULT_POINT_BIND.to_string()),
             imu_bind: get::<String>(c, "imu_bind")?.unwrap_or_else(|| DEFAULT_IMU_BIND.to_string()),
             state_bind: get::<String>(c, "state_bind")?
                 .unwrap_or_else(|| DEFAULT_STATE_BIND.to_string()),
-            lidar_ip: get(c, "lidar_ip")?,
-            cmd_port: get::<u32>(c, "cmd_port")?.map_or(DEFAULT_CMD_PORT, |v| v as u16),
-            host_ip: get(c, "host_ip")?,
-            host_prefix_len: get::<u32>(c, "host_prefix_len")?.map_or(24, |v| v as u8),
+            lidar_ip: get_ip(c, "lidar_ip")?,
+            cmd_port: get_in_range(c, "cmd_port", 1..=65_535)?.unwrap_or(DEFAULT_CMD_PORT),
+            host_ip: get_ip(c, "host_ip")?,
+            host_prefix_len: get_in_range(c, "host_prefix_len", 0..=32)?.unwrap_or(24),
             auto_configure: get(c, "auto_configure")?.unwrap_or(false),
             start_streaming: get(c, "start_streaming")?.unwrap_or(false),
             enable_imu: get(c, "enable_imu")?.unwrap_or(true),
@@ -262,7 +283,7 @@ impl Mid360Config {
             replay_pace: get(c, "replay_pace")?.unwrap_or(false),
             capture_thread,
             ring_slots: get::<u32>(c, "ring_slots")?.map(|n| (n as usize).max(1)),
-            capture_priority,
+            capture_priority: get_in_range(c, "capture_priority", 1..=99)?,
             capture_cpu: get::<u32>(c, "capture_cpu")?.map(|n| n as usize),
         })
     }
@@ -392,9 +413,35 @@ mod tests {
     }
 
     #[test]
-    fn bad_enum_spelling_is_a_config_error() {
+    fn a_bad_value_is_an_error_that_names_the_key() {
+        for (key, value) in [
+            ("rx_timestamping", Value::from("on".to_string())),
+            ("clock_synced", Value::from("Anchor".to_string())),
+            ("clock_unsynced", Value::from("anchor".to_string())),
+            ("cmd_port", Value::from(65_536u32)),
+            ("cmd_port", Value::from(0u32)),
+            ("host_prefix_len", Value::from(33u32)),
+            ("capture_priority", Value::from(100u32)),
+            ("lidar_ip", Value::from("192.168.1".to_string())),
+            ("host_ip", Value::from("lidar.local".to_string())),
+        ] {
+            let mut cc = ComponentConfig::new();
+            cc.set(key, value.clone());
+            let e = Mid360Config::from_component(Some(&cc)).expect_err(key);
+            assert!(e.to_string().contains(key), "{key} = {value:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn network_keys_parse() {
         let mut cc = ComponentConfig::new();
-        cc.set("rx_timestamping", "on".to_string());
-        assert!(Mid360Config::from_component(Some(&cc)).is_err());
+        cc.set("lidar_ip", "192.168.1.3".to_string());
+        cc.set("host_ip", "192.168.1.5".to_string());
+        cc.set("cmd_port", 65_535u32);
+        cc.set("host_prefix_len", 32u32);
+        let c = Mid360Config::from_component(Some(&cc)).expect("parse");
+        assert_eq!(c.lidar_ip, Some(Ipv4Addr::new(192, 168, 1, 3)));
+        assert_eq!(c.host_ip, Some(Ipv4Addr::new(192, 168, 1, 5)));
+        assert_eq!((c.cmd_port, c.host_prefix_len), (65_535, 32));
     }
 }

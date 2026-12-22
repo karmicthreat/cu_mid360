@@ -36,12 +36,15 @@
 //! ([`DeviceClock::backward_glitches`]).
 //! All times are `u64` nanoseconds.
 
-use std::str::FromStr;
-
 use crate::ingest::{RxStamp, RxStampKind};
 
 /// How a **synced** (PTP/GPS) packet's device stamp is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum SyncedMode {
     /// Anchor on the first synced packet and follow device deltas (default).
     #[default]
@@ -53,41 +56,19 @@ pub enum SyncedMode {
     HostNow,
 }
 
-impl FromStr for SyncedMode {
-    /// The accepted spellings.
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "anchor" => Ok(Self::Anchor),
-            "passthrough" => Ok(Self::Passthrough),
-            "host_now" => Ok(Self::HostNow),
-            _ => Err("anchor | passthrough | host_now"),
-        }
-    }
-}
-
 /// How an **unsynced** packet's device stamp is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Deserialize),
+    serde(rename_all = "snake_case")
+)]
 pub enum UnsyncedMode {
     /// Host time at processing (default).
     #[default]
     HostNow,
     /// Device stamp plus a [`MinOffsetFilter`] estimate of host − device.
     MinOffset,
-}
-
-impl FromStr for UnsyncedMode {
-    /// The accepted spellings.
-    type Err = &'static str;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "host_now" => Ok(Self::HostNow),
-            "min_offset" => Ok(Self::MinOffset),
-            _ => Err("host_now | min_offset"),
-        }
-    }
 }
 
 /// Default [`MinOffsetFilter`] window: 2 s.
@@ -860,18 +841,5 @@ mod tests {
             );
             assert_eq!(mapped, t(arrival), "packet {i}");
         }
-    }
-
-    #[test]
-    fn mode_spellings_parse() {
-        assert_eq!("anchor".parse(), Ok(SyncedMode::Anchor));
-        assert_eq!("passthrough".parse(), Ok(SyncedMode::Passthrough));
-        assert_eq!("host_now".parse(), Ok(SyncedMode::HostNow));
-        assert_eq!("host_now".parse(), Ok(UnsyncedMode::HostNow));
-        assert_eq!("min_offset".parse(), Ok(UnsyncedMode::MinOffset));
-        assert_eq!(
-            "x".parse::<SyncedMode>(),
-            Err("anchor | passthrough | host_now")
-        );
     }
 }
