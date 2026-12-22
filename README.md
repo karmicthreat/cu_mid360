@@ -36,7 +36,8 @@ from. The comment in the RON file says what to change for a real lidar.
 
 ## Status
 
-- Tested on a real Mid-360: points, IMU, discovery and setup.
+- Tested on a real Mid-360: points and IMU. Discovery and setup were tested too, but
+  the command code has changed since and has not been tried again on a real lidar.
 - **Not yet tested on a real Mid-360S or Mid-360L.** They use the same protocol,
   and support for them follows Livox's documents. There is a report of a Mid-360S
   that sends data but answers no commands; if yours does that,
