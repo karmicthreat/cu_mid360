@@ -1,11 +1,38 @@
-# cu_mid360
+# cu-mid360
 
 A driver for the **Livox Mid-360**, **Mid-360S** and **Mid-360L** lidars: point
-cloud, built-in IMU and device health over UDP. Pure Rust, no `unsafe`, no vendor
-library. Runs on Linux and macOS with Rust 1.98 or later.
+cloud, built-in IMU and device health over UDP. Pure Rust, for Linux and macOS,
+with Rust 1.98 or later.
 
 Use it with [Copper](https://github.com/copper-project/copper-rs) 1.4 (the
 default), or on its own.
+
+## Try it
+
+The repository has a short recording, so you need no lidar:
+
+```sh
+git clone https://github.com/karmicthreat/cu_mid360 && cd cu_mid360
+cargo run --release --example copper
+```
+
+```text
+120096 points, nearest 1.90 m; 120 IMU samples, last z acceleration 7.05 m/s²
+```
+
+The recording lasts under a second; after it, the counts are 0. Ctrl-C stops the
+program. [`examples/copper.rs`](examples/copper.rs) and
+[`examples/copper.ron`](examples/copper.ron) are a complete application to start
+from. The comment in the RON file says what to change for a real lidar.
+
+| Example | What it does |
+|---|---|
+| `copper` | Copper application: prints points and IMU data |
+| `plain` | the same without Copper |
+| `configure` | finds a lidar and makes it send to this computer |
+| `dump` | checks that data arrives, and prints packet counts |
+| `state` | prints the lidar's health and time sync |
+| `capture_latency` | measures the capture thread |
 
 ## Status
 
@@ -21,16 +48,11 @@ default), or on its own.
 
 ## Use with Copper
 
-| Task | Output |
-|---|---|
-| `Mid360Lidar` | `Mid360PointCloud` (a `PointCloudSoa<96>`), one packet per cycle |
-| `Mid360Imu` | `cu_sensor_payloads::ImuPayload`, one sample per cycle |
-| `Mid360Health` | `Mid360HealthStatus`: work state, temperature, fault codes, time sync, and motor speed and point rate if the lidar sends them |
-| `Mid360PointBatchSource`, `Mid360ImuBatchSource` | **Experimental.** Everything received since the last cycle |
-
 ```toml
 [dependencies]
-cu_mid360 = { git = "https://github.com/karmicthreat/cu_mid360" }
+cu29 = "1.4"
+cu-sensor-payloads = "1.4"
+cu-mid360 = { git = "https://github.com/karmicthreat/cu_mid360" }
 ```
 
 ```ron
@@ -40,49 +62,54 @@ tasks: [
     }),
     (id: "imu", type: "cu_mid360::Mid360Imu"),
     (id: "health", type: "cu_mid360::Mid360Health"),
+    (id: "mapper", type: "tasks::Mapper"),    // yours
 ],
 cnx: [
-    (src: "lidar", dst: "...", msg: "cu_mid360::Mid360PointCloud"),
-    (src: "imu", dst: "...", msg: "cu_sensor_payloads::ImuPayload"),
-    (src: "health", dst: "...", msg: "cu_mid360::Mid360HealthStatus"),
+    (src: "lidar", dst: "mapper", msg: "cu_mid360::Mid360PointCloud"),
+    (src: "imu", dst: "mapper", msg: "cu_sensor_payloads::ImuPayload"),
+    (src: "health", dst: "mapper", msg: "cu_mid360::Mid360HealthStatus"),
 ],
+runtime: (rate_target_hz: 3000),
 ```
 
-A Mid-360 sends about 2,083 point packets and 200 IMU samples a second.
-`Mid360Lidar` and `Mid360Imu` read one per cycle, so a slower loop falls behind.
-Use the batch tasks for that.
+`host_ip` is this computer's address on the lidar's subnet.
 
-The tasks can be stopped and started again. A stop closes the socket and finishes
-the recording.
+| Task | Output |
+|---|---|
+| `Mid360Lidar` | `Mid360PointCloud` (a `PointCloudSoa<96>`), one packet per cycle |
+| `Mid360Imu` | `cu_sensor_payloads::ImuPayload`, one sample per cycle |
+| `Mid360Health` | `Mid360HealthStatus`: work state, temperature, fault codes, time sync, and motor speed and point rate if the lidar sends them |
+| `Mid360PointBatchSource`, `Mid360ImuBatchSource` | **Experimental.** Everything received since the last cycle ([below](#batch-tasks-experimental)) |
+
+- **Rate.** A Mid-360 sends about 2,083 point packets and 200 IMU samples a second.
+  `Mid360Lidar` and `Mid360Imu` read one per cycle, so a slower loop falls behind.
+  Use the batch tasks for that.
+- **No data.** In a cycle without a packet, the message has no payload.
+- **Time.** Each point has its own time, and the message's `tov` covers the packet.
+  With PTP or GPS sync, point times follow the lidar's clock. Without sync, and for
+  `Mid360Imu`, time is when the packet was read. [Time](#time) has the settings to
+  change that.
+- **Stop and start.** A stop closes the socket and finishes the recording. A start
+  opens them again.
+- **Reflection.** For Copper's remote debugging, turn on the `reflect` feature.
 
 ## Use without Copper
 
 ```toml
 [dependencies]
-cu_mid360 = { git = "https://github.com/karmicthreat/cu_mid360", default-features = false }
+cu-mid360 = { git = "https://github.com/karmicthreat/cu_mid360", default-features = false }
 ```
 
 This gives you the packet parser, the capture thread, recording and replay, the
 lidar commands, clock mapping and statistics.
-[`examples/plain.rs`](examples/plain.rs) uses most of them, and runs on the
-recording in this repository:
+[`examples/plain.rs`](examples/plain.rs) uses most of them:
 
 ```sh
 cargo run --release --no-default-features --example plain -- tests/data/mid360.pcap
 ```
 
-It logs nothing. Problems that do not stop a source, such as a refused thread
-priority or a failed recording, come from `PacketSource::next_event()`.
-
-## IMU position
-
-`LidarModel::imu_position_m()` gives the position of the IMU in the point cloud's
-frame, from the Livox user manuals. The axes of the two are parallel.
-
-| Model | x, y, z (mm) |
-|---|---|
-| Mid-360, Mid-360S | 11.0, 23.29, −44.12 |
-| Mid-360L | 23.68, −22.05, −43.86 |
+Problems that do not stop a source, such as a refused thread priority or a failed
+recording, come from `PacketSource::next_event()`. Nothing is logged.
 
 ## Set up the lidar
 
@@ -92,13 +119,13 @@ one of these:
 
 - Set `host_ip` and `auto_configure` on the lidar task, as above. It finds the
   lidar and sets it up at start.
-- Run the example: `cargo run --example configure -- 192.168.1.5 56301 56401 --start`
+- In a clone of this repository: `cargo run --example configure -- 192.168.1.5 --start`
 - Set the destination in Livox Viewer 2.
 
 With the last two, leave `auto_configure` off: the tasks then only listen, and send
 the lidar nothing.
 
-To check the data without Copper: `cargo run --example dump -- 0.0.0.0:56301 0.0.0.0:56401`
+To check that data arrives: `cargo run --example dump`
 
 **No data?** Check the host IP and subnet, then the firewall. The host receives on
 UDP 56301 (points), 56401 (IMU), 56201 (health) and 56000 (discovery), and sends to
@@ -130,7 +157,19 @@ cnx: [
 ],
 ```
 
-A point batch log is about 2 MB/s.
+A point batch log is about 2 MB/s. To log the statistics but not the points, turn
+the batch task's logging off and send its statistics through
+`cu_mid360::Mid360StatsRelay`, a task that passes them on.
+
+## IMU position
+
+`LidarModel::imu_position_m()` gives the position of the IMU in the point cloud's
+frame, from the Livox user manuals. The axes of the two are parallel.
+
+| Model | x, y, z (mm) |
+|---|---|
+| Mid-360, Mid-360S | 11.0, 23.29, −44.12 |
+| Mid-360L | 23.68, −22.05, −43.86 |
 
 ## Configuration
 
@@ -148,7 +187,7 @@ Every key is optional. A value of the wrong type or out of range is an error at 
 | `host_ip` | *(none)* | this host's IP on the lidar subnet (required for `auto_configure`) |
 | `host_prefix_len` | `24` | lidar subnet's CIDR prefix; sets the subnet-directed discovery broadcast |
 | `auto_configure` | `false` | on start: discover + set this host as the point/IMU destination |
-| `start_streaming` | `false` | also send the work-mode "start" command |
+| `start_streaming` | `false` | also start the lidar. Needs `auto_configure` or `lidar_ip` |
 | `enable_imu` | `true` | request IMU data when configuring/starting |
 | `motor_speed` | *(left as it is)* | `normal`, `low` (Mid-360S; Livox's documents disagree about the Mid-360L) or `high` (Mid-360L). Needs `auto_configure` |
 | `point_rate` | *(left as it is)* | `50000`, `80000` or `100000` points per second (Mid-360L). Needs `auto_configure` |

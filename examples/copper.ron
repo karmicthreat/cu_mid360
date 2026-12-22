@@ -1,0 +1,34 @@
+// The graph of examples/copper.rs. As it is, it replays the recording in this
+// repository. For a real lidar, remove the "replay_pcap" and "replay_pace" lines
+// and set "host_ip" to this computer's address on the lidar's subnet.
+(
+    tasks: [
+        (
+            id: "lidar",
+            type: "cu_mid360::Mid360Lidar",
+            config: {
+                "replay_pcap": "tests/data/mid360.pcap",
+                "replay_pace": true,
+                "host_ip": "192.168.1.5",
+                "auto_configure": true,
+                "start_streaming": true,
+            },
+        ),
+        (
+            id: "imu",
+            type: "cu_mid360::Mid360Imu",
+            config: {
+                "replay_pcap": "tests/data/mid360.pcap",
+                "replay_pace": true,
+            },
+        ),
+        (id: "print", type: "Print"),
+    ],
+    cnx: [
+        (src: "lidar", dst: "print", msg: "cu_mid360::Mid360PointCloud"),
+        (src: "imu", dst: "print", msg: "cu_sensor_payloads::ImuPayload"),
+    ],
+    // The lidar task takes one packet per cycle, and a Mid-360 sends about 2,083
+    // a second.
+    runtime: (rate_target_hz: 3000),
+)

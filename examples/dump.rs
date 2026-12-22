@@ -9,7 +9,7 @@
 //! overwrites, kernel drops, refused datagrams).
 //!
 //! Run:  cargo run --example dump -- [point_bind] [imu_bind]
-//! e.g.  cargo run --example dump -- 0.0.0.0:56301 0.0.0.0:56401
+//! The defaults are 0.0.0.0:56301 and 0.0.0.0:56401.
 
 use std::time::{Duration, Instant};
 
