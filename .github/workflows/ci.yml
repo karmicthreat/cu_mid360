@@ -18,8 +18,8 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # With Copper (the default) and without.
-        features: ["", "--no-default-features"]
+        # With Copper (the default), with its reflection, and without Copper.
+        features: ["", "--features reflect", "--no-default-features"]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.98.0

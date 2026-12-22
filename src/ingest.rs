@@ -29,6 +29,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
+#[cfg(feature = "copper")]
+use cu29::prelude::*;
+
 use crate::pcap::{PcapReader, PcapWriter};
 use crate::ring::{RingConsumer, RingProducer, ring};
 use crate::timebase::wall_now_ns;
@@ -50,7 +53,8 @@ pub const MAX_DATAGRAM: usize = 1500;
         serde::Serialize,
         serde::Deserialize,
         cu29::bincode::Encode,
-        cu29::bincode::Decode
+        cu29::bincode::Decode,
+        Reflect
     )
 )]
 pub enum RxStampKind {
@@ -323,7 +327,7 @@ impl CaptureCounts {
 
 /// A non-blocking source of datagrams. See the module docs for why the surface
 /// is this small.
-pub trait PacketSource {
+pub trait PacketSource: Send {
     /// Receive at most one datagram, non-blocking.
     ///
     /// * `Ok(None)` — no datagram this cycle. This folds in `WouldBlock` and, on
@@ -1093,7 +1097,7 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
 ///   [`SourceEvent::ReplayStopped`])
 ///   it reports idle forever.
 pub struct PcapReplaySource {
-    reader: PcapReader<Box<dyn Read>>,
+    reader: PcapReader<Box<dyn Read + Send>>,
     dst_port: Option<u16>,
     /// The reader's current datagram is held back by pacing.
     pending: bool,
@@ -1110,7 +1114,7 @@ pub struct PcapReplaySource {
 /// Pacing state. Only the clock's *elapsed* time is used, so its epoch does not
 /// matter.
 struct Pacing {
-    now_ns: Box<dyn FnMut() -> u64>,
+    now_ns: Box<dyn FnMut() -> u64 + Send>,
     /// `(first capture ts, clock at first release)`.
     anchor: Option<(u64, u64)>,
 }
@@ -1122,9 +1126,12 @@ impl PcapReplaySource {
     }
 
     /// Replay a capture from any reader (tests use an in-memory cursor).
-    pub fn from_reader(reader: impl Read + 'static, dst_port: Option<u16>) -> io::Result<Self> {
+    pub fn from_reader(
+        reader: impl Read + Send + 'static,
+        dst_port: Option<u16>,
+    ) -> io::Result<Self> {
         Ok(Self {
-            reader: PcapReader::new(Box::new(reader) as Box<dyn Read>)?,
+            reader: PcapReader::new(Box::new(reader) as Box<dyn Read + Send>)?,
             dst_port,
             pending: false,
             pacing: None,
@@ -1140,7 +1147,7 @@ impl PcapReplaySource {
     /// later one only once the clock has advanced by at least its
     /// capture-time offset from the first.
     #[must_use]
-    pub fn paced(mut self, now_ns: impl FnMut() -> u64 + 'static) -> Self {
+    pub fn paced(mut self, now_ns: impl FnMut() -> u64 + Send + 'static) -> Self {
         self.pacing = Some(Pacing {
             now_ns: Box::new(now_ns),
             anchor: None,

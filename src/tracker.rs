@@ -488,7 +488,10 @@ pub trait BatchPayload: CuMsgPayload + Default {
 
 /// The stream-specific half of a batch task: the inner task of
 /// [`BatchSource`]. Implemented by `Mid360Lidar` (points) and `Mid360Imu`.
-pub trait BatchTask: CuSrcTask + Sized {
+pub trait BatchTask: CuSrcTask + Send + Sync + Sized + 'static {
+    /// The task's public name and its path, for reflection.
+    const NAME: &'static str;
+    const PATH: &'static str;
     /// The batch payload.
     type Batch: BatchPayload;
     /// Datagrams taken per cycle (the batch's capacity).
@@ -532,11 +535,35 @@ pub trait BatchTask: CuSrcTask + Sized {
 /// connected (or `__nc__`). On a quiet cycle (nothing received, lost or
 /// refused) the batch output holds an empty batch with no time of validity.
 #[derive(Reflect)]
-pub struct BatchSource<T> {
+#[reflect(no_field_bounds, from_reflect = false, type_path = false)]
+pub struct BatchSource<T: BatchTask> {
+    #[reflect(ignore)]
     inner: T,
 }
 
-impl<T> Freezable for BatchSource<T> {}
+impl<T: BatchTask> TypePath for BatchSource<T> {
+    fn type_path() -> &'static str {
+        T::PATH
+    }
+
+    fn short_type_path() -> &'static str {
+        T::NAME
+    }
+
+    fn type_ident() -> Option<&'static str> {
+        Some(T::NAME)
+    }
+
+    fn crate_name() -> Option<&'static str> {
+        Some("cu_mid360")
+    }
+
+    fn module_path() -> Option<&'static str> {
+        Some("cu_mid360")
+    }
+}
+
+impl<T: BatchTask> Freezable for BatchSource<T> {}
 
 impl<T: BatchTask> BatchSource<T> {
     /// Construct around an injected [`PacketSource`] (tests, simulation, a

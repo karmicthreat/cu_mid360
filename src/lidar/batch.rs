@@ -40,6 +40,8 @@ use crate::tracker::{BatchSource, BatchTask, StreamTracker};
 pub type Mid360PointBatchSource = BatchSource<Mid360Lidar>;
 
 impl BatchTask for Mid360Lidar {
+    const NAME: &'static str = "Mid360PointBatchSource";
+    const PATH: &'static str = "cu_mid360::Mid360PointBatchSource";
     type Batch = Mid360PointBatch;
     const CAPACITY: usize = POINT_BATCH_PACKETS;
 

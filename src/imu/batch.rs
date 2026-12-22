@@ -43,6 +43,8 @@ use crate::tracker::{BatchSource, BatchTask, StreamTracker};
 pub type Mid360ImuBatchSource = BatchSource<Mid360Imu>;
 
 impl BatchTask for Mid360Imu {
+    const NAME: &'static str = "Mid360ImuBatchSource";
+    const PATH: &'static str = "cu_mid360::Mid360ImuBatchSource";
     type Batch = Mid360ImuBatch;
     const CAPACITY: usize = IMU_BATCH_CAPACITY;
 

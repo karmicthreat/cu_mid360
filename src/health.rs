@@ -61,6 +61,7 @@ fn decode_state(data: &[u8]) -> Result<StateInfo, &'static str> {
     Decode,
     Reflect,
 )]
+#[reflect(from_reflect = false)]
 pub struct Mid360HealthStatus {
     /// Device work state (`0x8006`); 1 = normal/sampling.
     pub work_state: u8,
@@ -109,6 +110,7 @@ impl From<StateInfo> for Mid360HealthStatus {
 /// registered as the state destination by the lidar task's bring-up (the
 /// `0x0005` key), or out-of-band via `examples/configure`.
 #[derive(Reflect)]
+#[reflect(from_reflect = false)]
 pub struct Mid360Health {
     #[reflect(ignore)]
     cfg: Mid360Config,

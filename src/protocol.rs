@@ -27,6 +27,9 @@
 
 use core::fmt;
 
+#[cfg(feature = "copper")]
+use cu29::prelude::*;
+
 use zerocopy::byteorder::little_endian::{F32, I32, U16, U32, U64};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned};
 
@@ -107,7 +110,13 @@ pub(crate) const KEY_POINT_RATE: u16 = 0x0029;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     feature = "copper",
-    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode),
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        bincode::Encode,
+        bincode::Decode,
+        Reflect
+    ),
     serde(rename_all = "snake_case")
 )]
 pub enum MotorSpeed {
@@ -141,7 +150,13 @@ impl MotorSpeed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(
     feature = "copper",
-    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        bincode::Encode,
+        bincode::Decode,
+        Reflect
+    )
 )]
 pub enum PointRate {
     /// 50,000 points/s.
@@ -526,7 +541,13 @@ pub fn classify_data(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "copper",
-    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        bincode::Encode,
+        bincode::Decode,
+        Reflect
+    )
 )]
 pub struct CartesianHighPoint {
     pub x_mm: i32,
@@ -613,7 +634,13 @@ pub fn parse_imu(data: &[u8]) -> Result<ImuSample, ParseError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[cfg_attr(
     feature = "copper",
-    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        bincode::Encode,
+        bincode::Decode,
+        Reflect
+    )
 )]
 #[non_exhaustive]
 pub enum SeqEvent {

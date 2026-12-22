@@ -111,6 +111,7 @@ impl Decode<()> for Mid360PointCloud {
 /// **and** IMU streams at this host (`host_ip` + the configured bind ports), and
 /// optionally starts streaming. The IMU task stays a passive listener.
 #[derive(Reflect)]
+#[reflect(from_reflect = false)]
 pub struct Mid360Lidar {
     #[reflect(ignore)]
     cfg: Mid360Config,
@@ -151,7 +152,7 @@ impl Mid360Lidar {
         source: Option<Box<dyn PacketSource>>,
         batch: bool,
     ) -> CuResult<Self> {
-        let source = TaskSource::new(&cfg, Stream::Points, source)?;
+        let mut source = TaskSource::new(&cfg, Stream::Points, source)?;
         let wants_control = cfg.auto_configure || cfg.start_streaming;
         let owns_device = wants_control && source.is_live();
         if wants_control && !owns_device {

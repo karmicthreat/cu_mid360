@@ -37,3 +37,19 @@ struct BatchGraphApp {}
 fn batch_tasks_and_relay_wire_into_a_graph() {
     let _ = std::mem::size_of::<BatchGraphApp>();
 }
+
+/// Copper's debug tools look tasks up by type path, so the two batch tasks, one
+/// generic type, must not share one.
+#[cfg(feature = "reflect")]
+#[test]
+fn reflection_names_each_batch_task() {
+    use cu_mid360::{Mid360ImuBatchSource, Mid360PointBatchSource};
+    assert_eq!(
+        Mid360PointBatchSource::type_path(),
+        "cu_mid360::Mid360PointBatchSource"
+    );
+    assert_eq!(
+        Mid360ImuBatchSource::type_path(),
+        "cu_mid360::Mid360ImuBatchSource"
+    );
+}

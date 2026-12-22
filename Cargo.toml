@@ -1,5 +1,5 @@
 [package]
-name = "cu_mid360"
+name = "cu-mid360"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
@@ -9,6 +9,7 @@ description = "Driver for the Livox Mid-360, Mid-360S and Mid-360L lidars (point
 keywords = ["copper", "cu29", "livox", "mid360", "lidar"]
 categories = ["science::robotics", "hardware-support"]
 repository = "https://github.com/karmicthreat/cu_mid360"
+readme = "README.md"
 exclude = ["tests/", ".github/"]
 
 [package.metadata.copper]
@@ -21,11 +22,13 @@ host_os = ["linux", "macos"]
 default = ["copper"]
 # The Copper tasks, payloads and config reading. Without it the crate is the
 # plain driver: protocol, control, capture, replay, timing and statistics.
-copper = ["dep:cu29", "dep:cu-sensor-payloads", "dep:bincode", "dep:serde"]
+copper = ["dep:cu29", "dep:cu29-build", "dep:cu-sensor-payloads", "dep:bincode", "dep:serde"]
+# Copper's reflection, which its remote debugging and Bevy tools use.
+reflect = ["copper", "cu29/reflect", "cu-sensor-payloads/reflect"]
 
 [dependencies]
-cu29 = { version = "=1.4.0", optional = true }
-cu-sensor-payloads = { version = "=1.4.0", optional = true }
+cu29 = { version = "~1.4.0", optional = true }
+cu-sensor-payloads = { version = "~1.4.0", optional = true }
 # cu29's own bincode fork: the versions must match.
 bincode = { package = "cu-bincode", version = "~2.3.0", default-features = false, features = ["derive", "alloc"], optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
@@ -38,10 +41,17 @@ socket2 = "0.5"
 nix = { version = "0.31", default-features = false, features = ["socket", "uio", "net", "sched"] }
 thread-priority = "3"
 
+[build-dependencies]
+cu29-build = { version = "~1.4.0", optional = true }
+
 [dev-dependencies]
 proptest = "1"
 
 # Keeps the crate independent of any parent workspace.
+[[example]]
+name = "copper"
+required-features = ["copper"]
+
 [[example]]
 name = "capture_latency"
 required-features = ["copper"]

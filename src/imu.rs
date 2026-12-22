@@ -29,6 +29,7 @@ pub use batch::Mid360ImuBatchSource;
 /// task's config changes only that mode (so e.g. `clock_synced: "passthrough"`
 /// puts lidar and IMU on the same PTP timebase).
 #[derive(Reflect)]
+#[reflect(from_reflect = false)]
 pub struct Mid360Imu {
     #[reflect(ignore)]
     cfg: Mid360Config,
@@ -54,7 +55,7 @@ impl Mid360Imu {
         source: Option<Box<dyn PacketSource>>,
         batch: bool,
     ) -> CuResult<Self> {
-        let source = TaskSource::new(&cfg, Stream::Imu, source)?;
+        let mut source = TaskSource::new(&cfg, Stream::Imu, source)?;
         Ok(Self {
             tracker: Self::new_tracker(&cfg, source.is_live(), batch),
             cfg,

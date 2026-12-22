@@ -3,6 +3,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::{Mutex, PoisonError};
 
 use cu29::prelude::*;
 
@@ -17,7 +18,9 @@ use crate::ingest::{
 /// A task's [`PacketSource`] and how it behaves over stop and start.
 pub(crate) struct TaskSource {
     stream: Stream,
-    source: Option<Box<dyn PacketSource>>,
+    /// Never locked: the `Mutex` only makes the task `Sync`, which Copper's
+    /// `reflect` feature asks of it, without asking it of every source.
+    source: Option<Mutex<Box<dyn PacketSource>>>,
     /// Given to `with_source`: it cannot be reopened, so `stop()` keeps it.
     injected: bool,
     stopped: bool,
@@ -33,7 +36,7 @@ impl TaskSource {
         let mut s = Self {
             stream,
             injected: injected.is_some(),
-            source: injected,
+            source: injected.map(Mutex::new),
             stopped: false,
         };
         s.open(cfg)?;
@@ -46,7 +49,7 @@ impl TaskSource {
         if self.source.is_none() {
             let who = self.stream.name();
             self.source =
-                Some(open_source(cfg, self.stream).map_err(|e| {
+                Some(open_source(cfg, self.stream).map(Mutex::new).map_err(|e| {
                     CuError::new_with_cause(&format!("mid360: open {who} source"), e)
                 })?);
             if let Some(ip) = cfg.lidar_ip {
@@ -69,8 +72,9 @@ impl TaskSource {
     pub(crate) fn stop(&mut self, ctx: &CuContext) {
         self.stopped = true;
         if !self.injected
-            && let Some(mut src) = self.source.take()
+            && let Some(src) = self.source.take()
         {
+            let mut src = src.into_inner().unwrap_or_else(PoisonError::into_inner);
             src.close();
             log_events(ctx, self.stream.name(), src.as_mut());
         }
@@ -78,11 +82,13 @@ impl TaskSource {
 
     /// The source; `None` only between `stop()` and `start()`.
     pub(crate) fn get(&mut self) -> Option<&mut Box<dyn PacketSource>> {
-        self.source.as_mut()
+        self.source
+            .as_mut()
+            .map(|s| s.get_mut().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(crate) fn is_live(&self) -> bool {
-        self.source.as_ref().is_some_and(|s| s.is_live())
+    pub(crate) fn is_live(&mut self) -> bool {
+        self.get().is_some_and(|s| s.is_live())
     }
 
     /// Accept datagrams from the lidar at `ip` only (the kernel filters). A
@@ -93,10 +99,10 @@ impl TaskSource {
             Stream::Imu => LIDAR_IMU_PORT,
             Stream::State => return,
         };
-        let Some(src) = self.source.as_mut() else {
+        let (who, peer) = (self.stream.name(), SocketAddr::from((ip, port)));
+        let Some(src) = self.get() else {
             return;
         };
-        let (who, peer) = (self.stream.name(), SocketAddr::from((ip, port)));
         match src.connect(peer) {
             Ok(()) => debug!("mid360 {}: source pinned to {}", who, peer),
             Err(e) => warning!(
