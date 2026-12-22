@@ -13,8 +13,9 @@
 
 use std::time::{Duration, Instant};
 
-use cu_mid360::batch::{IMU_BATCH_CAPACITY, POINT_BATCH_PACKETS};
-use cu_mid360::config::{DEFAULT_IMU_BIND, DEFAULT_POINT_BIND};
+use cu_mid360::capture::{
+    DEFAULT_IMU_BIND, DEFAULT_POINT_BIND, IMU_BATCH_CAPACITY, POINT_BATCH_PACKETS,
+};
 use cu_mid360::protocol::{HEADER_LEN, cartesian_high_points, parse_header, parse_imu};
 use cu_mid360::{CaptureOptions, CaptureSource, PacketSource, RxTimestamping, Stream};
 

@@ -66,10 +66,13 @@ impl TaskSource {
 
     /// For `stop()`: close the source, which releases its port and finishes its
     /// recording. An injected source is kept.
-    pub(crate) fn stop(&mut self) {
+    pub(crate) fn stop(&mut self, ctx: &CuContext) {
         self.stopped = true;
-        if !self.injected {
-            self.source = None;
+        if !self.injected
+            && let Some(mut src) = self.source.take()
+        {
+            src.close();
+            log_events(ctx, self.stream.name(), src.as_mut());
         }
     }
 
@@ -106,10 +109,17 @@ impl TaskSource {
     }
 }
 
+/// Log what `src` has to report.
+pub(crate) fn log_events(ctx: &CuContext, who: &str, src: &mut dyn PacketSource) {
+    while let Some(e) = src.next_event() {
+        warning!(ctx, "mid360 {}: {}", who, e.to_string());
+    }
+}
+
 /// Build the source a task reads from, per its config:
 ///
 /// * `replay_pcap` set → a [`PcapReplaySource`] filtered on the stream's port (paced
-///   against a fresh real-time [`RobotClock`] if `replay_pace`, and then, for a
+///   against real time if `replay_pace`, and then, for a
 ///   task with `capture_thread`, buffered in a capture ring so it drains like a
 ///   live capture); no socket.
 /// * otherwise, `capture_thread` set → a [`CaptureSource`]: a capture thread
@@ -133,11 +143,10 @@ fn open_source(cfg: &Mid360Config, stream: Stream) -> io::Result<Box<dyn PacketS
         Some(path) => {
             let mut replay = PcapReplaySource::open(path, Some(bind_addr.port()))?;
             if cfg.replay_pace {
-                // Only elapsed time is used, so a fresh real-time clock paces at
-                // the captured rate. (A simulation that wants sim-time pacing
+                // (A simulation that wants sim-time pacing
                 // builds the source itself with `paced(its_clock)` and passes it
                 // to `with_source`.)
-                replay = replay.paced(RobotClock::new());
+                replay = replay.paced_realtime();
                 if cfg.capture_thread {
                     replay = replay.buffered(slots);
                 }
@@ -235,6 +244,10 @@ mod tests {
         }
     }
 
+    fn ctx() -> CuContext {
+        CuContext::new_mock_clock().0
+    }
+
     fn free_addr() -> SocketAddr {
         let probe = UdpSocket::bind("127.0.0.1:0").expect("bind");
         probe.local_addr().expect("addr")
@@ -271,7 +284,7 @@ mod tests {
                 let mut src = TaskSource::new(&cfg, stream, None).expect("open");
                 assert!(!src.start(&cfg).expect("start"), "nothing to start over");
                 deliver(&mut src, addr);
-                src.stop();
+                src.stop(&ctx());
                 assert!(src.get().is_none());
                 drop(UdpSocket::bind(addr).expect("the port is free"));
                 assert!(src.start(&cfg).expect("start"), "stream state starts over");
@@ -286,7 +299,7 @@ mod tests {
         let frames = vec![point_packet(0, 0, 96)];
         let injected = Box::new(ScriptedSource::new(frames));
         let mut src = TaskSource::new(&cfg, Stream::Points, Some(injected)).expect("inject");
-        src.stop();
+        src.stop(&ctx());
         assert!(src.start(&cfg).expect("start"));
         let mut buf = [0u8; 1500];
         assert!(src.get().unwrap().recv(&mut buf).unwrap().is_some());
@@ -306,7 +319,7 @@ mod tests {
             for _run in 0..2 {
                 let mut src = TaskSource::new(&cfg, Stream::Points, None).expect("open");
                 deliver(&mut src, addr);
-                src.stop();
+                src.stop(&ctx());
                 src.start(&cfg).expect("start");
                 deliver(&mut src, addr);
             }

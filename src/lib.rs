@@ -1,34 +1,69 @@
 //! # cu_mid360
 //!
-//! A [Copper](https://github.com/copper-project/copper-rs) (`cu29`) source-task
-//! driver for the **Livox Mid-360** LiDAR — point cloud and built-in IMU, over
-//! the Livox UDP protocol.
+//! A driver for the **Livox Mid-360** lidar: point cloud, built-in IMU and
+//! health, over the lidar's UDP protocol.
 //!
-//! It outputs copper's standard sensor payloads (`cu-sensor-payloads`), so it
-//! drops in alongside copper's own LiDAR/IMU drivers:
+//! It can be used in two ways:
 //!
-//! * [`Mid360Lidar`] — `CuSrcTask` → [`Mid360PointCloud`] (a `PointCloudSoa`).
-//! * [`Mid360Imu`] — `CuSrcTask` → `cu_sensor_payloads::ImuPayload`.
-//! * [`Mid360Health`] — `CuSrcTask` → [`Mid360HealthStatus`] (the `0x0102`
-//!   state/health push: work state, core temp, diagnostic/HMS fault codes).
-//! * [`Mid360PointBatchSource`] / [`Mid360ImuBatchSource`] — every point packet
-//!   / IMU sample since the previous cycle as one [`Mid360PointBatch`] /
-//!   [`Mid360ImuBatch`], read by a [`capture`] thread into a lock-free
-//!   ring so none waits on the copper loop (plus [`Mid360StreamStats`]).
+//! * **With [Copper](https://github.com/copper-project/copper-rs)** (`cu29`; the
+//!   default `copper` feature): source tasks that output Copper's standard
+//!   sensor payloads.
+//! * **On its own** (`default-features = false`): the same capture, parsing,
+//!   timing and control code, without Copper.
 //!
-//! The wire parsing lives in [`protocol`] (pure, no I/O, unit-tested). The tasks
-//! drive it through the [`ingest`] [`PacketSource`] seam (the production
-//! [`AfInetSource`] wraps a `UdpSocket`, optionally with Linux receive
-//! timestamps; [`ScriptedSource`] feeds canned frames to integration tests;
-//! [`RecordingSource`] / [`PcapReplaySource`] record and replay raw packets as
-//! pcap files).
+//! ## Without Copper
 //!
-//! Timing and health: [`timebase`] maps device stamps onto copper time
-//! ([`DeviceClock`], [`MinOffsetFilter`]); [`stats`] keeps per-window watchdog
-//! statistics, published by the batch tasks as a second output
-//! ([`Mid360StreamStats`]).
+//! * [`protocol`] parses the packets (no I/O, no allocation).
+//! * [`PacketSource`] is where packets come from: [`CaptureSource`] (a socket
+//!   read by its own thread into a lock-free ring), [`AfInetSource`] (a plain
+//!   socket), [`PcapReplaySource`] (a recording) or [`ScriptedSource`] (tests).
+//!   [`RecordingSource`] wraps any of them and records it.
+//! * [`DeviceClock`] maps the lidar's time stamps onto the host's clock.
+//! * [`control`] finds, configures, starts and stops the lidar.
+//! * [`stats`] keeps loss, delay and jitter statistics per time window.
 //!
-//! ## Usage (RON)
+//! This part logs nothing: problems that do not stop a source are returned by
+//! [`PacketSource::next_event`].
+//!
+//! ```no_run
+//! use cu_mid360::capture::{DEFAULT_POINT_BIND, POINT_BATCH_PACKETS};
+//! use cu_mid360::protocol::{HEADER_LEN, cartesian_high_points, classify_data, point_drop_reason};
+//! use cu_mid360::{CaptureOptions, CaptureSource, PacketSource, Stream};
+//!
+//! # fn main() -> std::io::Result<()> {
+//! let options = CaptureOptions::new(Stream::Points, DEFAULT_POINT_BIND);
+//! let mut source = CaptureSource::spawn(&options)?;
+//! loop {
+//!     source.drain(POINT_BATCH_PACKETS, &mut |packet| {
+//!         if let Ok(header) = classify_data(packet.data, point_drop_reason) {
+//!             let data = &packet.data[HEADER_LEN..];
+//!             for point in cartesian_high_points(data, header.dot_num.into()) {
+//!                 println!("{} {} {}", point.x_m(), point.y_m(), point.z_m());
+//!             }
+//!         }
+//!     })?;
+//!     while let Some(problem) = source.next_event() {
+//!         eprintln!("{problem}");
+//!     }
+//!     std::thread::sleep(std::time::Duration::from_millis(10));
+//! }
+//! # }
+//! ```
+//!
+//! `examples/plain.rs` also checks for lost packets and puts the points on the
+//! host's clock.
+//!
+//! ## With Copper
+//!
+//! * `Mid360Lidar` outputs `Mid360PointCloud` (a `PointCloudSoa`) per packet.
+//! * `Mid360Imu` outputs `cu_sensor_payloads::ImuPayload` per sample.
+//! * `Mid360Health` outputs `Mid360HealthStatus` (the `0x0102` state push: work
+//!   state, core temperature, diagnostic and HMS fault codes).
+//! * `Mid360PointBatchSource` / `Mid360ImuBatchSource` output every point packet
+//!   / IMU sample since the previous cycle as one batch, plus
+//!   [`Mid360StreamStats`]. A capture thread reads the socket, so no packet
+//!   waits for the Copper loop.
+//!
 //! ```ron
 //! tasks: [
 //!     (id: "lidar",  type: "cu_mid360::Mid360Lidar",
@@ -40,52 +75,65 @@
 //! ]
 //! ```
 //!
-//! By default the driver is a **passive UDP listener** — point the Mid-360 at
-//! this host (via Livox Viewer, or the [`control`] discovery/config functions:
-//! [`discover_one`], [`set_host_destination`], [`configure`]). The lidar task can
-//! also auto-provision on start (`auto_configure: true` + `host_ip`).
+//! By default the tasks only listen: point the lidar at this host with Livox
+//! Viewer or `examples/configure.rs`. The lidar task can also do that itself on
+//! start (`auto_configure: true` + `host_ip`).
 
 #![forbid(unsafe_code)]
 
-pub mod batch;
 pub mod capture;
-pub mod config;
 pub mod control;
 pub mod ingest;
 pub mod pcap;
 pub mod protocol;
 mod ring;
-mod source;
 pub mod stats;
 pub mod timebase;
 
+pub use capture::{CaptureOptions, CaptureSource, Stream};
+pub use control::{
+    DiscoveredLidar, configure, discover_one, set_host_destination, start_streaming, stop_streaming,
+};
+pub use ingest::{
+    AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,
+    RecordingSource, RxStamp, RxStampKind, RxTimestamping, ScriptedSource, SourceEvent,
+};
+pub use protocol::StateInfo;
+pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
+pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};
+
+// The Copper side.
+#[cfg(feature = "copper")]
+pub mod batch;
+#[cfg(feature = "copper")]
+pub mod config;
+#[cfg(feature = "copper")]
 mod health;
+#[cfg(feature = "copper")]
 mod imu;
+#[cfg(feature = "copper")]
 mod lidar;
+#[cfg(feature = "copper")]
 mod ratelimit;
+#[cfg(feature = "copper")]
+mod source;
+#[cfg(feature = "copper")]
+mod tracker;
+
+#[cfg(feature = "copper")]
+pub use {
+    batch::{
+        BatchCounts, Mid360ImuBatch, Mid360ImuSample, Mid360PacketInfo, Mid360Point,
+        Mid360PointBatch, Mid360Seq, Mid360StatsRelay,
+    },
+    config::Mid360Config,
+    health::{Mid360Health, Mid360HealthStatus},
+    imu::{Mid360Imu, Mid360ImuBatchSource},
+    lidar::{MAX_POINTS, Mid360Lidar, Mid360PointBatchSource, Mid360PointCloud},
+};
+
 #[cfg(test)]
 mod test_support;
 // Lets `test_support` name the crate as the integration tests do.
 #[cfg(test)]
 extern crate self as cu_mid360;
-mod tracker;
-
-pub use batch::{
-    BatchCounts, Mid360ImuBatch, Mid360ImuSample, Mid360PacketInfo, Mid360Point, Mid360PointBatch,
-    Mid360Seq, Mid360StatsRelay,
-};
-pub use capture::{CaptureOptions, CaptureSource, Stream};
-pub use config::Mid360Config;
-pub use control::{
-    DiscoveredLidar, configure, discover_one, set_host_destination, start_streaming, stop_streaming,
-};
-pub use health::{Mid360Health, Mid360HealthStatus};
-pub use imu::{Mid360Imu, Mid360ImuBatchSource};
-pub use ingest::{
-    AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,
-    RecordingSource, RxStamp, RxStampKind, RxTimestamping, ScriptedSource,
-};
-pub use lidar::{MAX_POINTS, Mid360Lidar, Mid360PointBatchSource, Mid360PointCloud};
-pub use protocol::StateInfo;
-pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
-pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};

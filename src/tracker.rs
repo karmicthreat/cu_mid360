@@ -16,9 +16,10 @@
 use cu29::prelude::*;
 
 use crate::batch::BatchCounts;
-use crate::ingest::{CaptureCounts, Datagram, HW_STAMP_MISSING, PacketSource};
+use crate::ingest::{CaptureCounts, Datagram, PacketSource};
 use crate::protocol::{Header, SeqEvent, classify_seq};
 use crate::ratelimit::RateLimiter;
+use crate::source::log_events;
 use crate::stats::{BREACH_SLOW_LOOP, Mid360StreamStats, StreamStatsAccumulator};
 use crate::timebase::{DeviceClock, RxHost, RxTimebase, wall_now_ns};
 
@@ -54,7 +55,6 @@ pub struct StreamTracker {
     capture_last: CaptureCounts,
     capture_loss_rl: RateLimiter,
     capture_reject_rl: RateLimiter,
-    warned_hw_fallback: bool,
     /// Datagrams the task itself refused since the previous poll (batch tasks).
     task_refused: u64,
     /// Refused datagrams (short or wrong type), capture thread and task.
@@ -104,7 +104,6 @@ impl StreamTracker {
             capture_last: CaptureCounts::default(),
             capture_loss_rl: RateLimiter::warn_default(),
             capture_reject_rl: RateLimiter::warn_default(),
-            warned_hw_fallback: false,
             task_refused: 0,
             rejected_total: 0,
             last_backlog: 0,
@@ -116,6 +115,11 @@ impl StreamTracker {
             discards_any_source,
             watch,
         }
+    }
+
+    /// `"lidar"` / `"imu"`, for log lines.
+    pub(crate) fn who(&self) -> &'static str {
+        self.who
     }
 
     /// Packets lost so far, from `udp_cnt` gaps.
@@ -318,10 +322,6 @@ impl StreamTracker {
                 counts.oversize
             );
         }
-        if d.hw_fallback > 0 && !self.warned_hw_fallback {
-            self.warned_hw_fallback = true;
-            warning!(ctx, "mid360 {}: {}", self.who, HW_STAMP_MISSING);
-        }
         if let Some(w) = self.watch.as_mut() {
             w.acc.record_capture(&d);
         }
@@ -379,9 +379,10 @@ impl StreamTracker {
         if !self.clock.wants_rx(synced) {
             return RxHost::Unusable;
         }
-        self.rx.to_copper(dg.rx_stamp, dg.replay_lag_ns, now, || {
-            *wall_ns.get_or_insert_with(wall_now_ns)
-        })
+        self.rx
+            .to_copper(dg.rx_stamp, dg.replay_lag_ns, now.as_nanos(), || {
+                *wall_ns.get_or_insert_with(wall_now_ns)
+            })
     }
 
     /// Map an accepted packet's device stamp to copper time through the
@@ -398,7 +399,10 @@ impl StreamTracker {
     ) -> CuTime {
         let synced = h.time_type.is_synced();
         let rx = self.rx_host(now, wall_ns, synced, dg);
-        let t = self.clock.map_rx(h.timestamp_ns, now, rx, synced);
+        let t = CuTime::from_nanos(
+            self.clock
+                .map_rx(h.timestamp_ns, now.as_nanos(), rx, synced),
+        );
         self.warn_glitches(ctx, now);
         t
     }
@@ -415,7 +419,8 @@ impl StreamTracker {
     ) {
         let synced = h.time_type.is_synced();
         let rx = self.rx_host(now, wall_ns, synced, dg);
-        self.clock.observe(h.timestamp_ns, now, rx, synced);
+        self.clock
+            .observe(h.timestamp_ns, now.as_nanos(), rx, synced);
     }
 
     /// A batch task's second pass: map every entry of `batch` with what the
@@ -424,7 +429,7 @@ impl StreamTracker {
     pub(crate) fn settle<B: BatchPayload>(&mut self, ctx: &CuContext, now: CuTime, batch: &mut B) {
         let clock = &mut self.clock;
         batch.for_each_time(&mut |device_ns, synced, time| {
-            *time = clock.map_observed(device_ns, now, synced);
+            *time = CuTime::from_nanos(clock.map_observed(device_ns, now.as_nanos(), synced));
         });
         self.warn_glitches(ctx, now);
     }
@@ -597,6 +602,7 @@ impl<T: BatchTask> CuSrcTask for BatchSource<T> {
                 }
             })
             .map_err(|e| CuError::new_with_cause("mid360: batch drain", e))?;
+        log_events(ctx, tracker.who(), src.as_mut());
         tracker.settle(ctx, now, batch);
         tracker.watch_backlog(ctx, now, drained.backlog, src.ring_slots(), T::CAPACITY);
         let polled = tracker.poll(ctx, now, src.capture_counts());

@@ -6,7 +6,6 @@
 use cu_mid360::timebase::{
     DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode, rx_stamp_to_host,
 };
-use cu29::clock::CuTime;
 use proptest::prelude::*;
 
 /// One packet as the clock sees it: device stamp, host now, optional receive
@@ -33,7 +32,7 @@ proptest! {
         let mut c = DeviceClock::with_modes(synced, UnsyncedMode::MinOffset, MinOffsetFilter::default());
         let mut last = 0u64;
         for (dev, host, rx, is_synced) in packets {
-            let out = c.map_with_rx(dev, CuTime::from_nanos(host), rx, is_synced).as_nanos();
+            let out = c.map_with_rx(dev, host, rx, is_synced);
             prop_assert!(out >= last, "mapped {out} < previous {last}");
             last = out;
         }

@@ -445,7 +445,7 @@ fn check_ack(ack: AckStatus, what: &str) -> io::Result<()> {
 /// Tell the lidar to stream its point cloud, IMU, **and** state/health pushes to
 /// `host_ip` at the given host ports (lidar source ports default to
 /// 56300 / 56400 / 56200). The state key (`0x0005`) is what makes the lidar push
-/// `0x0102` frames to the [`crate::Mid360Health`] task.
+/// `0x0102` frames to the `Mid360Health` task.
 pub fn set_host_destination(
     lidar_ip: Ipv4Addr,
     cmd_port: u16,

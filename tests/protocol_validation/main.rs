@@ -27,6 +27,7 @@ mod imu;
 mod pcap;
 mod point_cloud;
 mod regressions;
+#[cfg(feature = "copper")]
 mod replay;
 mod state;
 #[path = "../../src/test_support.rs"]

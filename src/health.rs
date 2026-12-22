@@ -21,7 +21,7 @@ use crate::control::parse_frame;
 use crate::ingest::PacketSource;
 use crate::protocol::{StateInfo, parse_state_tlv};
 use crate::ratelimit::RateLimiter;
-use crate::source::TaskSource;
+use crate::source::{TaskSource, log_events};
 
 /// `cmd_id` of the lidar's state/health push.
 const CMD_PUSH_STATE: u16 = 0x0102;
@@ -186,7 +186,10 @@ impl CuSrcTask for Mid360Health {
         // State frames are a 24-byte control header + a 401-byte TLV payload.
         let mut buf = [0u8; 1024];
         let recv = match self.source.get() {
-            Some(src) => src.recv(&mut buf),
+            Some(src) => {
+                log_events(ctx, "health", src.as_mut());
+                src.recv(&mut buf)
+            }
             None => {
                 new_msg.clear_payload();
                 return Ok(());
@@ -246,7 +249,7 @@ impl CuSrcTask for Mid360Health {
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
         // Releases the port and finishes a recording; `start()` opens it again.
-        self.source.stop();
+        self.source.stop(ctx);
         debug!(ctx, "mid360 health: stopped");
         Ok(())
     }

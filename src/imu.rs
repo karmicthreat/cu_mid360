@@ -8,7 +8,7 @@ use crate::config::Mid360Config;
 use crate::ingest::PacketSource;
 use crate::protocol::{HEADER_LEN, Reject, classify_data, imu_drop_reason, parse_imu};
 use crate::ratelimit::RateLimiter;
-use crate::source::TaskSource;
+use crate::source::{TaskSource, log_events};
 use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
 use crate::tracker::{StreamTracker, StreamWatch};
@@ -129,7 +129,7 @@ impl CuSrcTask for Mid360Imu {
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
         // Passive listener: no device command to send. This releases the port and
         // finishes a recording; `start()` opens it again.
-        self.source.stop();
+        self.source.stop(ctx);
         debug!(ctx, "mid360 imu: stopped");
         Ok(())
     }
@@ -140,6 +140,7 @@ impl Mid360Imu {
         let mut buf = [0u8; 256];
         let (recv, counts) = match self.source.get() {
             Some(src) => {
+                log_events(ctx, "imu", src.as_mut());
                 // After a start or re-provision, nothing queued before this
                 // cycle (from a capture ring; a socket is left as it is).
                 self.tracker.begin_cycle(src.as_mut());

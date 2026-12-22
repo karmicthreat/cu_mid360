@@ -14,12 +14,7 @@ use crate::timebase::{
     MinOffsetFilter, SyncedMode, UnsyncedMode, saturate_u32,
 };
 
-/// Default host bind address for the point-cloud stream (Mid-360 sends to 56301).
-pub const DEFAULT_POINT_BIND: &str = "0.0.0.0:56301";
-/// Default host bind address for the IMU stream (Mid-360 sends to 56401).
-pub const DEFAULT_IMU_BIND: &str = "0.0.0.0:56401";
-/// Default host bind address for the state/health stream (Mid-360 sends to 56201).
-pub const DEFAULT_STATE_BIND: &str = "0.0.0.0:56201";
+pub use crate::capture::{DEFAULT_IMU_BIND, DEFAULT_POINT_BIND, DEFAULT_STATE_BIND};
 /// Default lidar command port (we send control frames here).
 pub const DEFAULT_CMD_PORT: u16 = 56100;
 

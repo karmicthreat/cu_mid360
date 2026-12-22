@@ -31,10 +31,7 @@ use crate::stats::Mid360StreamStats;
 use crate::timebase::saturate_u32;
 use crate::tracker::BatchPayload;
 
-/// Most IMU samples in one [`Mid360ImuBatch`] (0.32 s at 200 Hz).
-pub const IMU_BATCH_CAPACITY: usize = 64;
-/// Most point packets in one [`Mid360PointBatch`] (~31 ms at ~2,083 pkt/s).
-pub const POINT_BATCH_PACKETS: usize = 64;
+pub use crate::capture::{IMU_BATCH_CAPACITY, POINT_BATCH_PACKETS};
 /// Most points in one [`Mid360PointBatch`] (64 packets × 96 points).
 pub const POINT_BATCH_POINTS: usize = POINT_BATCH_PACKETS * MAX_POINTS;
 

@@ -35,19 +35,31 @@ use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use cu29::prelude::*;
-
 use crate::ingest::{
     CaptureCounts, Datagram, Drained, MAX_DATAGRAM, PacketSource, PcapRecorder, RECV_BUFFER_BYTES,
-    RxStamp, RxTimestamping, discard_ring, drain_by_recv, is_no_data, v4_or_unspecified,
+    RxStamp, RxTimestamping, SourceEvent, discard_ring, drain_by_recv, is_no_data,
+    v4_or_unspecified,
 };
 use crate::protocol::{classify_data, imu_drop_reason, point_drop_reason};
 use crate::ring::{RingConsumer, RingProducer, ring};
 #[cfg(not(target_os = "linux"))]
 use crate::timebase::wall_now_ns;
+
+/// Default host bind address for the point-cloud stream (Mid-360 sends to 56301).
+pub const DEFAULT_POINT_BIND: &str = "0.0.0.0:56301";
+/// Default host bind address for the IMU stream (Mid-360 sends to 56401).
+pub const DEFAULT_IMU_BIND: &str = "0.0.0.0:56401";
+/// Default host bind address for the state/health stream (Mid-360 sends to 56201).
+pub const DEFAULT_STATE_BIND: &str = "0.0.0.0:56201";
+/// Most datagrams one cycle takes from a stream's capture (the batch payloads'
+/// capacity): 64 IMU samples, 64 point packets.
+pub const IMU_BATCH_CAPACITY: usize = 64;
+/// See [`IMU_BATCH_CAPACITY`].
+pub const POINT_BATCH_PACKETS: usize = 64;
 
 /// How long a blocked capture thread waits before checking for a stop.
 const STOP_POLL: Duration = Duration::from_millis(50);
@@ -178,7 +190,7 @@ impl RingSource {
 
     /// A source reading `ring`, reporting `slots` (as a capture thread's
     /// does). Its counters other than `ring_dropped` stay zero.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "copper"))]
     pub(crate) fn with_slots(ring: RingConsumer, slots: usize) -> Self {
         Self {
             slots: Some(slots),
@@ -274,6 +286,7 @@ pub struct CaptureSource {
     thread: Option<JoinHandle<()>>,
     latency: Option<Arc<LatencyHistogram>>,
     record_path: Option<PathBuf>,
+    events: Receiver<SourceEvent>,
 }
 
 impl CaptureSource {
@@ -287,18 +300,12 @@ impl CaptureSource {
         let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RECV_BUFFER_BYTES);
         #[cfg(target_os = "linux")]
         linux::enable(&socket, opts.rx_timestamping)?;
-        #[cfg(not(target_os = "linux"))]
-        if opts.rx_timestamping != RxTimestamping::Off {
-            debug!(
-                "mid360 {}: no kernel receive stamps on this OS; the capture thread stamps datagrams",
-                opts.stream.name()
-            );
-        }
         let counters = Arc::new(CaptureCounters::default());
         let (prod, cons) = ring(opts.ring_slots, opts.stream.slot_bytes());
         let local = v4_or_unspecified(socket.local_addr()?);
+        let (tx, events) = channel();
         let rec = match opts.record_pcap.as_deref() {
-            Some(path) => Some(PcapRecorder::create(path, local)?),
+            Some(path) => Some(PcapRecorder::create(path, local, tx.clone())?),
             None => None,
         };
         let record_path = rec.as_ref().and_then(|r| r.path().map(Path::to_path_buf));
@@ -312,6 +319,7 @@ impl CaptureSource {
             stream: opts.stream,
             counters: counters.clone(),
             latency: latency.clone(),
+            events: tx,
         };
         let thread_socket = socket.try_clone()?;
         let (stop2, rx, prio, cpu) = (stop.clone(), opts.rx_timestamping, opts.priority, opts.cpu);
@@ -319,7 +327,7 @@ impl CaptureSource {
         let thread = std::thread::Builder::new()
             .name(format!("mid360-cap-{name}"))
             .spawn(move || {
-                apply_scheduling(name, prio, cpu);
+                apply_scheduling(&cap.events, prio, cpu);
                 run(&thread_socket, &mut cap, &stop2, rx);
             })?;
         Ok(Self {
@@ -333,6 +341,7 @@ impl CaptureSource {
             thread: Some(thread),
             latency,
             record_path,
+            events,
         })
     }
 
@@ -363,10 +372,7 @@ impl CaptureSource {
 
 impl Drop for CaptureSource {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        self.close();
     }
 }
 
@@ -399,6 +405,18 @@ impl PacketSource for CaptureSource {
     fn ring_slots(&self) -> Option<usize> {
         self.ring.ring_slots()
     }
+
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        self.events.try_recv().ok()
+    }
+
+    /// Joins the capture thread, which finishes the recording as it ends.
+    fn close(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 /// The capture thread's state: the per-datagram work. Owns the recorder, which
@@ -409,6 +427,7 @@ struct Capture {
     stream: Stream,
     counters: Arc<CaptureCounters>,
     latency: Option<Arc<LatencyHistogram>>,
+    events: Sender<SourceEvent>,
 }
 
 impl Capture {
@@ -472,24 +491,21 @@ fn on_recv_error(counters: &CaptureCounters, e: &io::Error) {
     std::thread::sleep(Duration::from_millis(10));
 }
 
-/// Apply `capture_priority` / `capture_cpu` to the calling thread, warning
-/// (once, at thread start) when it is refused or unsupported.
-fn apply_scheduling(who: &str, priority: Option<u8>, cpu: Option<usize>) {
+/// Apply the `priority` / `cpu` options to the calling thread, reporting a
+/// setting that is refused or unsupported.
+fn apply_scheduling(events: &Sender<SourceEvent>, priority: Option<u8>, cpu: Option<usize>) {
+    let refused = |setting, error: String| {
+        let _ = events.send(SourceEvent::SchedulingRefused { setting, error });
+    };
     #[cfg(target_os = "linux")]
     {
         if let Some(cpu) = cpu {
             let mut set = nix::sched::CpuSet::new();
-            let r = set
+            if let Err(e) = set
                 .set(cpu)
-                .and_then(|()| nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set));
-            match r {
-                Ok(()) => debug!("mid360 {}: capture thread pinned to CPU {}", who, cpu),
-                Err(e) => warning!(
-                    "mid360 {}: capture_cpu = {} refused: {}",
-                    who,
-                    cpu,
-                    e.to_string()
-                ),
+                .and_then(|()| nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set))
+            {
+                refused("cpu", format!("{cpu}: {e}"));
             }
         }
         if let Some(p) = priority {
@@ -507,23 +523,19 @@ fn apply_scheduling(who: &str, priority: Option<u8>, cpu: Option<usize>) {
                     )
                     .map_err(|e| format!("{e:?}"))
                 });
-            match r {
-                Ok(()) => debug!("mid360 {}: capture thread SCHED_FIFO {}", who, p),
-                Err(e) => warning!(
-                    "mid360 {}: capture_priority = {} refused (needs CAP_SYS_NICE / rtprio): {}",
-                    who,
-                    p,
-                    e
-                ),
+            if let Err(e) = r {
+                refused(
+                    "priority",
+                    format!("{p}: {e} (needs CAP_SYS_NICE / rtprio)"),
+                );
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    if priority.is_some() || cpu.is_some() {
-        warning!(
-            "mid360 {}: capture_priority / capture_cpu are Linux-only; ignored",
-            who
-        );
+    for (setting, set) in [("priority", priority.is_some()), ("cpu", cpu.is_some())] {
+        if set {
+            refused(setting, "needs Linux".to_string());
+        }
     }
 }
 
@@ -743,6 +755,9 @@ mod linux {
         };
         let (stamp, hw_missing) = pick_stamp(rx, t);
         if hw_missing {
+            if cap.counters.hw_fallback.load(Ordering::Relaxed) == 0 {
+                let _ = cap.events.send(super::SourceEvent::NoHardwareStamps);
+            }
             bump(&cap.counters.hw_fallback);
         }
         if stamp.is_none() {
@@ -787,6 +802,7 @@ mod linux {
                 stream: Stream::Imu,
                 counters: Arc::new(CaptureCounters::default()),
                 latency: None,
+                events: std::sync::mpsc::channel().0,
             };
             let counters = cap.counters.clone();
             let ld = |c: &AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
@@ -941,13 +957,21 @@ mod tests {
         assert!(cap.is_live());
         let to = cap.local_addr().unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
         for i in 0..200u16 {
             tx.send_to(&point_packet(i, 0, 96), to).unwrap();
             if i % 50 == 0 {
                 tx.send_to(&[1, 2, 3], to).unwrap(); // short: refused
             }
+            // Let the thread keep up: a small default socket buffer (Linux)
+            // does not hold all of them.
+            while i % 50 == 49
+                && cap.capture_counts().received < u64::from(i / 50 + i + 2)
+                && Instant::now() < deadline
+            {
+                std::thread::yield_now();
+            }
         }
-        let deadline = Instant::now() + Duration::from_secs(3);
         let mut seen = Vec::new();
         while seen.len() < 200 && Instant::now() < deadline {
             cap.drain(64, &mut |dg| {
@@ -1023,6 +1047,20 @@ mod tests {
             assert!(Instant::now() < deadline, "datagram arrives");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_refused_setting_is_reported() {
+        let mut opts = CaptureOptions::new(Stream::Points, "127.0.0.1:0");
+        opts.cpu = Some(1_000_000);
+        let mut src = CaptureSource::spawn(&opts).expect("spawn");
+        src.close(); // the thread has run
+        let event = src.next_event().expect("reported");
+        assert!(
+            matches!(event, SourceEvent::SchedulingRefused { setting: "cpu", .. }),
+            "{event}"
+        );
+        assert_eq!(src.next_event(), None, "once");
     }
 
     #[test]

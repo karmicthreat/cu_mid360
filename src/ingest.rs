@@ -27,9 +27,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
-
-use cu29::prelude::*;
 
 use crate::pcap::{PcapReader, PcapWriter};
 use crate::ring::{RingConsumer, RingProducer, ring};
@@ -45,16 +44,15 @@ pub const RECV_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DATAGRAM: usize = 1500;
 
 /// Which clock a receive stamp was taken from.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    cu29::bincode::Encode,
-    cu29::bincode::Decode,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "copper",
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        cu29::bincode::Encode,
+        cu29::bincode::Decode
+    )
 )]
 pub enum RxStampKind {
     /// Kernel software stamp, `CLOCK_REALTIME` (also what a replayed Wireshark
@@ -141,7 +139,8 @@ pub enum RxTimestamping {
     Software,
     /// NIC hardware stamps (`SOF_TIMESTAMPING_RX_HARDWARE | RAW_HARDWARE`).
     /// Assumes something else (e.g. `ptp4l`) has enabled stamping on the card;
-    /// falls back to the software stamp (logged once) when none arrives.
+    /// falls back to the software stamp when none arrives
+    /// ([`SourceEvent::NoHardwareStamps`]).
     Hardware,
 }
 
@@ -240,6 +239,55 @@ pub(crate) fn drain_by_recv<S: PacketSource + ?Sized>(
         delivered += 1;
     }
     Ok(delivered)
+}
+
+/// A one-off problem in a source that does not stop it, for the caller to log:
+/// see [`PacketSource::next_event`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SourceEvent {
+    /// Receive stamps were asked for on a system without them (they need
+    /// Linux): datagrams carry none.
+    NoReceiveStamps,
+    /// Hardware stamps were asked for and the network card supplied none:
+    /// software stamps are used.
+    NoHardwareStamps,
+    /// The capture thread runs with its default scheduling: `setting` was
+    /// refused, or needs Linux.
+    SchedulingRefused {
+        setting: &'static str,
+        error: String,
+    },
+    /// The recording stopped: the file could not be written.
+    RecordingFailed(String),
+    /// The disk is too slow: this many records are missing from the recording so
+    /// far. Reported at the first loss, and with the total at the end.
+    RecordsDropped(u64),
+    /// The replay ended early at a record that cannot be read.
+    ReplayStopped(String),
+}
+
+impl std::fmt::Display for SourceEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoReceiveStamps => {
+                write!(f, "receive stamps need Linux; datagrams carry none")
+            }
+            Self::NoHardwareStamps => write!(
+                f,
+                "the network card supplied no hardware stamp; using software stamps (is ptp4l / hwstamp_ctl enabling RX stamping on this interface?)"
+            ),
+            Self::SchedulingRefused { setting, error } => {
+                write!(f, "capture thread: {setting} refused: {error}")
+            }
+            Self::RecordingFailed(e) => write!(f, "recording stopped: {e}"),
+            Self::RecordsDropped(n) => write!(
+                f,
+                "the disk is too slow for the recording; {n} record(s) dropped so far"
+            ),
+            Self::ReplayStopped(e) => write!(f, "replay stopped: {e}"),
+        }
+    }
 }
 
 /// Cumulative loss and provenance counters of a buffering source (a
@@ -357,6 +405,18 @@ pub trait PacketSource {
     fn ring_slots(&self) -> Option<usize> {
         None
     }
+
+    /// The next problem to report, if any. The driver itself logs nothing: poll
+    /// this until `None`, once per cycle and after [`close`](Self::close).
+    /// Costs next to nothing when there is none. Default: `None`.
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        None
+    }
+
+    /// Stop the source's threads and finish its recording, so that
+    /// [`next_event`](Self::next_event) can report how that went. Dropping the
+    /// source does the same, without the report. Default: nothing to do.
+    fn close(&mut self) {}
 }
 
 /// Lets a boxed source be wrapped again (e.g. `RecordingSource<Box<dyn PacketSource>>`).
@@ -387,6 +447,14 @@ impl<P: PacketSource + ?Sized> PacketSource for Box<P> {
 
     fn ring_slots(&self) -> Option<usize> {
         (**self).ring_slots()
+    }
+
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        (**self).next_event()
+    }
+
+    fn close(&mut self) {
+        (**self).close();
     }
 }
 
@@ -427,16 +495,14 @@ fn fold_no_data<T>(r: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-/// The one-off warning when `rx_timestamping = hardware` gets no hardware
-/// stamps (logged after the stream name).
-pub(crate) const HW_STAMP_MISSING: &str = "rx_timestamping = hardware but the NIC supplied no hardware stamp; using software stamps (is ptp4l / hwstamp_ctl enabling RX stamping on this interface?)";
-
 /// The production [`PacketSource`]: an AF_INET `UdpSocket` with a raised
 /// `SO_RCVBUF`, optionally `connect()`ed to the lidar's 5-tuple for kernel-side
 /// source pinning, and optionally (Linux) with `SO_TIMESTAMPING` receive stamps.
 /// Works identically on Linux and macOS — no eBPF, no root.
 pub struct AfInetSource {
     socket: UdpSocket,
+    /// A problem not yet reported.
+    event: Option<SourceEvent>,
     #[cfg(target_os = "linux")]
     rx_ts: Option<linux_rx::RxTimestamper>,
 }
@@ -455,7 +521,8 @@ impl AfInetSource {
     ///
     /// On Linux, `Software`/`Hardware` set `SO_TIMESTAMPING` (an error here is
     /// returned, since the caller asked for it). On other systems the stamps are
-    /// always `None`; a non-`Off` mode logs one warning and continues.
+    /// always `None`; a non-`Off` mode reports
+    /// [`SourceEvent::NoReceiveStamps`] and continues.
     pub fn bind_with(bind: &str, rx: RxTimestamping) -> io::Result<Self> {
         let socket = UdpSocket::bind(bind)?;
         socket.set_nonblocking(true)?;
@@ -468,17 +535,16 @@ impl AfInetSource {
                 RxTimestamping::Off => None,
                 mode => Some(linux_rx::RxTimestamper::enable(&socket, mode)?),
             };
-            Ok(Self { socket, rx_ts })
+            Ok(Self {
+                socket,
+                event: None,
+                rx_ts,
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
-            if rx != RxTimestamping::Off {
-                warning!(
-                    "mid360: rx_timestamping = {} is Linux-only; receive stamps will be absent on this OS",
-                    rx.as_str()
-                );
-            }
-            Ok(Self { socket })
+            let event = (rx != RxTimestamping::Off).then_some(SourceEvent::NoReceiveStamps);
+            Ok(Self { socket, event })
         }
     }
 
@@ -504,7 +570,11 @@ impl PacketSource for AfInetSource {
     fn recv<'b>(&mut self, buf: &'b mut [u8]) -> io::Result<Option<Datagram<'b>>> {
         #[cfg(target_os = "linux")]
         if let Some(ts) = self.rx_ts.as_mut() {
-            return fold_no_data(ts.recv(&self.socket, buf));
+            let r = ts.recv(&self.socket, buf);
+            if ts.no_hw_stamp() {
+                self.event = Some(SourceEvent::NoHardwareStamps);
+            }
+            return fold_no_data(r);
         }
         fold_no_data(
             self.socket
@@ -517,6 +587,10 @@ impl PacketSource for AfInetSource {
         // Re-points the already-bound socket at the lidar 5-tuple; no rebind, so
         // it is safe to call again after a self-heal re-provision.
         self.socket.connect(peer)
+    }
+
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        self.event.take()
     }
 
     /// Empties the kernel receive buffer: non-blocking reads until there is
@@ -553,7 +627,6 @@ pub(crate) mod linux_rx {
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
     use std::os::fd::AsRawFd;
 
-    use cu29::prelude::*;
     use nix::sys::socket::{
         self, ControlMessageOwned, MsgFlags, SockaddrStorage, TimestampingFlag, Timestamps, sockopt,
     };
@@ -565,7 +638,8 @@ pub(crate) mod linux_rx {
         mode: RxTimestamping,
         /// Control-message buffer, allocated once here and reused per recv.
         cmsg: Vec<u8>,
-        warned_no_hw: bool,
+        missing_hw: bool,
+        reported_no_hw: bool,
     }
 
     /// Turn on `SO_TIMESTAMPING` for `mode` (not `Off`). Software stamps are
@@ -599,7 +673,8 @@ pub(crate) mod linux_rx {
             Ok(Self {
                 mode,
                 cmsg: nix::cmsg_space!(Timestamps),
-                warned_no_hw: false,
+                missing_hw: false,
+                reported_no_hw: false,
             })
         }
 
@@ -637,14 +712,18 @@ pub(crate) mod linux_rx {
         }
 
         /// Choose the stamp the mode asks for; in hardware mode fall back to the
-        /// software stamp (logging that once) when the card supplied none.
+        /// software stamp when the card supplied none.
         fn pick(&mut self, t: &Timestamps) -> Option<RxStamp> {
             let (stamp, hw_missing) = pick_stamp(self.mode, t);
-            if hw_missing && !self.warned_no_hw {
-                self.warned_no_hw = true;
-                warning!("mid360: {}", super::HW_STAMP_MISSING);
-            }
+            self.missing_hw |= hw_missing;
             stamp
+        }
+
+        /// Whether a hardware stamp was missing; true once.
+        pub(crate) fn no_hw_stamp(&mut self) -> bool {
+            let first = self.missing_hw && !self.reported_no_hw;
+            self.reported_no_hw |= first;
+            first
         }
     }
 
@@ -667,7 +746,7 @@ pub(crate) mod linux_rx {
 /// A scripted [`PacketSource`]: each `recv` pops the next queued frame, or yields
 /// `None` (idle / `WouldBlock`) once the queue is empty. Used by the `lidar`/`imu`
 /// task tests, and — being public — by **out-of-crate integration tests** that
-/// drive a task (via [`crate::Mid360Lidar::with_source`] et al.) with canned
+/// drive a task (via `Mid360Lidar::with_source` et al.) with canned
 /// datagrams, no NIC required. This is the public face of the ingest seam.
 pub struct ScriptedSource {
     queue: std::collections::VecDeque<(Vec<u8>, Option<RxStamp>)>,
@@ -752,9 +831,8 @@ const RECORD_IDLE: std::time::Duration = std::time::Duration::from_millis(5);
 /// [`push`](Self::push) copies a datagram into a ring of [`MAX_DATAGRAM`]-byte
 /// slots allocated up front (no allocation, lock or log per datagram); a
 /// writer thread owns the output and polls the ring. If the writer falls a
-/// whole ring behind, the oldest records are overwritten and counted (logged
-/// on the first loss and on close). A write error stops the recording
-/// (logged), never the caller. [`finish`](Self::finish) — or dropping it — lets
+/// whole ring behind, the oldest records are overwritten and counted. A
+/// write error stops the recording, never the caller. Both are sent to `events`. [`finish`](Self::finish) — or dropping it — lets
 /// the writer empty the ring, flush and exit.
 ///
 /// Every record time is `CLOCK_REALTIME` at capture: a software or
@@ -773,6 +851,7 @@ pub(crate) struct PcapRecorder {
     writer: Option<JoinHandle<()>>,
     /// The file being written (`None` for another kind of writer).
     path: Option<PathBuf>,
+    events: Sender<SourceEvent>,
 }
 
 /// Create `path`, or the first free numbered name next to it. Creating is
@@ -800,10 +879,14 @@ impl PcapRecorder {
     /// Record into a new file at `path`, or, if that exists, at the first free
     /// `name-1.pcap`, `name-2.pcap`, … next to it. `local` is written as every
     /// record's destination.
-    pub(crate) fn create(path: impl AsRef<Path>, local: SocketAddrV4) -> io::Result<Self> {
+    pub(crate) fn create(
+        path: impl AsRef<Path>,
+        local: SocketAddrV4,
+        events: Sender<SourceEvent>,
+    ) -> io::Result<Self> {
         let (file, path) = create_numbered(path.as_ref())?;
         let file = BufWriter::with_capacity(64 * 1024, file);
-        let mut rec = Self::new(file, local, RECORD_SLOTS)?;
+        let mut rec = Self::new(file, local, RECORD_SLOTS, events)?;
         rec.path = Some(path);
         Ok(rec)
     }
@@ -818,13 +901,14 @@ impl PcapRecorder {
         out: impl Write + Send + 'static,
         local: SocketAddrV4,
         slots: usize,
+        events: Sender<SourceEvent>,
     ) -> io::Result<Self> {
         // The global header is written here, so an unwritable file fails now.
         let mut pcap = PcapWriter::new(out)?;
         let (ring, mut cons) = ring(slots, MAX_DATAGRAM);
         let overwritten = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
-        let (lost, stop) = (overwritten.clone(), done.clone());
+        let (lost, stop, report) = (overwritten.clone(), done.clone(), events.clone());
         let writer = std::thread::Builder::new()
             .name("mid360-pcap".to_string())
             .spawn(move || {
@@ -844,15 +928,12 @@ impl PcapRecorder {
                         if let Err(err) =
                             pcap.write_udp_stamped(record_ns, e.stamp, e.src, local, payload)
                         {
-                            warning!(
-                                "mid360: pcap recording failed, recording stopped: {}",
-                                err.to_string()
-                            );
+                            let _ = report.send(SourceEvent::RecordingFailed(err.to_string()));
                             return;
                         }
                     }
                     if cons.dropped() > 0 && lost.swap(cons.dropped(), Ordering::Relaxed) == 0 {
-                        warning!("mid360: pcap recorder behind; dropping the oldest records");
+                        let _ = report.send(SourceEvent::RecordsDropped(cons.dropped()));
                     }
                     if last {
                         break;
@@ -860,7 +941,7 @@ impl PcapRecorder {
                     std::thread::sleep(RECORD_IDLE);
                 }
                 if let Err(e) = pcap.into_inner().flush() {
-                    warning!("mid360: pcap recording flush failed: {}", e.to_string());
+                    let _ = report.send(SourceEvent::RecordingFailed(e.to_string()));
                 }
             })?;
         Ok(Self {
@@ -870,6 +951,7 @@ impl PcapRecorder {
             done,
             writer: Some(writer),
             path: None,
+            events,
         })
     }
 
@@ -883,21 +965,22 @@ impl PcapRecorder {
         }
     }
 
-    /// Let the writer empty the ring, flush and exit; returns the records
-    /// lost (overwritten or larger than a slot). Dropping does the same.
+    /// [`stop`](Self::stop), returning the records lost.
     #[cfg(test)]
     pub(crate) fn finish(mut self) -> u64 {
         self.stop();
         self.overwritten.load(Ordering::Relaxed) + self.oversize
     }
 
-    fn stop(&mut self) {
+    /// Let the writer empty the ring, flush and exit, and report the records
+    /// lost (overwritten or larger than a slot). Dropping does the same.
+    pub(crate) fn stop(&mut self) {
         self.done.store(true, Ordering::Release);
         if let Some(w) = self.writer.take() {
             let _ = w.join();
             let lost = self.overwritten.load(Ordering::Relaxed) + self.oversize;
             if lost > 0 {
-                warning!("mid360: pcap recording closed; {} record(s) dropped", lost);
+                let _ = self.events.send(SourceEvent::RecordsDropped(lost));
             }
         }
     }
@@ -912,7 +995,7 @@ impl Drop for PcapRecorder {
 /// Wraps a [`PacketSource`] and records every datagram it yields — through
 /// [`recv`](PacketSource::recv) or [`drain`](PacketSource::drain) — into a
 /// pcap, through a writer thread fed by a 2,048-record ring that overwrites
-/// the oldest record (with a warning) if the disk falls behind; the source is
+/// the oldest record if the disk falls behind; the source is
 /// never blocked. Every record time is in one clock, `CLOCK_REALTIME`: the
 /// datagram's software or capture-thread stamp, else (a hardware stamp, or
 /// none) the wall-clock time of recording; the datagram's own stamp and its
@@ -922,6 +1005,7 @@ impl Drop for PcapRecorder {
 pub struct RecordingSource<S: PacketSource> {
     inner: S,
     recorder: PcapRecorder,
+    events: Receiver<SourceEvent>,
 }
 
 impl<S: PacketSource> RecordingSource<S> {
@@ -930,9 +1014,11 @@ impl<S: PacketSource> RecordingSource<S> {
     /// `name-2.pcap`, … next to it ([`path`](Self::path) tells which).
     /// `local` is the host address written as the destination of every record.
     pub fn create(inner: S, path: impl AsRef<Path>, local: SocketAddr) -> io::Result<Self> {
+        let (tx, events) = channel();
         Ok(Self {
             inner,
-            recorder: PcapRecorder::create(path, v4_or_unspecified(local))?,
+            recorder: PcapRecorder::create(path, v4_or_unspecified(local), tx)?,
+            events,
         })
     }
 
@@ -948,9 +1034,11 @@ impl<S: PacketSource> RecordingSource<S> {
         out: impl Write + Send + 'static,
         local: SocketAddr,
     ) -> io::Result<Self> {
+        let (tx, events) = channel();
         Ok(Self {
             inner,
-            recorder: PcapRecorder::new(out, v4_or_unspecified(local), RECORD_SLOTS)?,
+            recorder: PcapRecorder::new(out, v4_or_unspecified(local), RECORD_SLOTS, tx)?,
+            events,
         })
     }
 }
@@ -996,6 +1084,17 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
     fn ring_slots(&self) -> Option<usize> {
         self.inner.ring_slots()
     }
+
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        self.inner
+            .next_event()
+            .or_else(|| self.events.try_recv().ok())
+    }
+
+    fn close(&mut self) {
+        self.inner.close();
+        self.recorder.stop();
+    }
 }
 
 /// Replays the UDP datagrams of a classic pcap (as written by
@@ -1012,7 +1111,8 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
 ///   polls. [`paced`](Self::paced) instead releases each datagram once the
 ///   supplied clock has advanced by its record-time offset from the first one
 ///   (record times are all `CLOCK_REALTIME`, whatever clock the stamps are in).
-/// * At end of file (or a truncated tail, or a corrupt record, which is logged)
+/// * At end of file (or a truncated tail, or a corrupt record, reported as
+///   [`SourceEvent::ReplayStopped`])
 ///   it reports idle forever.
 pub struct PcapReplaySource {
     reader: PcapReader<Box<dyn Read>>,
@@ -1021,18 +1121,18 @@ pub struct PcapReplaySource {
     pending: bool,
     pacing: Option<Pacing>,
     finished: bool,
+    /// A problem not yet reported.
+    event: Option<SourceEvent>,
     /// A capture ring between the paced release and [`drain`](PacketSource::drain)
     /// (see [`buffered`](PcapReplaySource::buffered)), and its slots.
     buffer: Option<(RingProducer, RingConsumer)>,
     buffer_slots: Option<usize>,
 }
 
-/// Pacing state. Design choice: the clock is a cu29 [`RobotClock`] — the
-/// runtime's own clock type, so a simulation can pace against its mock clock and
-/// a live app against a real one — and only its *elapsed* time is used, so its
-/// epoch does not matter.
+/// Pacing state. Only the clock's *elapsed* time is used, so its epoch does not
+/// matter.
 struct Pacing {
-    clock: RobotClock,
+    now_ns: Box<dyn FnMut() -> u64>,
     /// `(first capture ts, clock at first release)`.
     anchor: Option<(u64, u64)>,
 }
@@ -1051,21 +1151,30 @@ impl PcapReplaySource {
             pending: false,
             pacing: None,
             finished: false,
+            event: None,
             buffer: None,
             buffer_slots: None,
         })
     }
 
-    /// Release datagrams against `clock`: the first goes out on the first
-    /// `recv`; each later one only once `clock` has advanced by at least its
+    /// Release datagrams against `now_ns`, any clock in nanoseconds (a
+    /// simulation passes its own): the first goes out on the first `recv`; each
+    /// later one only once the clock has advanced by at least its
     /// capture-time offset from the first.
     #[must_use]
-    pub fn paced(mut self, clock: RobotClock) -> Self {
+    pub fn paced(mut self, now_ns: impl FnMut() -> u64 + 'static) -> Self {
         self.pacing = Some(Pacing {
-            clock,
+            now_ns: Box::new(now_ns),
             anchor: None,
         });
         self
+    }
+
+    /// [`paced`](Self::paced) against real time (a monotonic clock started now).
+    #[must_use]
+    pub fn paced_realtime(self) -> Self {
+        let t0 = std::time::Instant::now();
+        self.paced(move || u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX))
     }
 
     /// Pass paced datagrams through a capture ring of `slots` entries, as a
@@ -1095,7 +1204,7 @@ impl PacketSource for PcapReplaySource {
                 Ok(Some(_)) => self.pending = true,
                 Ok(None) => self.finished = true,
                 Err(e) if e.kind() == ErrorKind::InvalidData => {
-                    warning!("mid360: pcap replay stopped: {}", e.to_string());
+                    self.event = Some(SourceEvent::ReplayStopped(e.to_string()));
                     self.finished = true;
                 }
                 Err(e) => return Err(e),
@@ -1106,7 +1215,7 @@ impl PacketSource for PcapReplaySource {
         };
         let mut replay_lag_ns = None;
         if let Some(p) = self.pacing.as_mut() {
-            let now = p.clock.now().as_nanos();
+            let now = (p.now_ns)();
             let (ts0, clk0) = *p.anchor.get_or_insert((d.ts_ns, now));
             let (elapsed, due) = (now.saturating_sub(clk0), d.ts_ns.saturating_sub(ts0));
             if elapsed < due {
@@ -1130,7 +1239,7 @@ impl PacketSource for PcapReplaySource {
     }
 
     fn drain(&mut self, max: usize, sink: &mut dyn FnMut(&Datagram<'_>)) -> io::Result<Drained> {
-        let clock_now = self.pacing.as_ref().map(|p| p.clock.now().as_nanos());
+        let clock_now = self.pacing.as_mut().map(|p| (p.now_ns)());
         let (Some(now), Some((mut prod, mut cons))) = (clock_now, self.buffer.take()) else {
             // Unbuffered or unpaced: the default, one `recv` per datagram.
             return Ok(Drained {
@@ -1184,11 +1293,31 @@ impl PacketSource for PcapReplaySource {
     fn ring_slots(&self) -> Option<usize> {
         self.buffer_slots
     }
+
+    fn next_event(&mut self) -> Option<SourceEvent> {
+        self.event.take()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A settable nanosecond clock for the paced-replay tests.
+    #[derive(Clone, Default)]
+    struct MockNs(Arc<AtomicU64>);
+
+    impl MockNs {
+        fn set_value(&self, ns: u64) {
+            self.0.store(ns, Ordering::Relaxed);
+        }
+    }
+
+    fn mock_clock() -> (impl FnMut() -> u64 + 'static, MockNs) {
+        let m = MockNs::default();
+        let c = m.clone();
+        (move || c.0.load(Ordering::Relaxed), m)
+    }
 
     #[test]
     fn af_inet_source_binds_sets_rcvbuf_and_reads_nothing_when_idle() {
@@ -1454,7 +1583,7 @@ mod tests {
             })
             .collect();
         let bytes = record(frames);
-        let (clock, mock) = RobotClock::mock();
+        let (clock, mock) = mock_clock();
         mock.set_value(100);
         let mut replay = PcapReplaySource::from_reader(io::Cursor::new(bytes), None)
             .expect("replay")
@@ -1490,7 +1619,7 @@ mod tests {
             })
             .collect();
         let bytes = record(frames);
-        let (clock, mock) = RobotClock::mock();
+        let (clock, mock) = mock_clock();
         mock.set_value(500);
         let mut replay = PcapReplaySource::from_reader(io::Cursor::new(bytes), None)
             .expect("replay")
@@ -1553,6 +1682,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_recording_is_reported_and_the_data_goes_on() {
+        /// Takes the global header, then is full.
+        struct Full(bool);
+        impl Write for Full {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Err(io::Error::from(ErrorKind::StorageFull));
+                }
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let inner = ScriptedSource::new(vec![vec![1], vec![2]]);
+        let local = "127.0.0.1:1".parse().unwrap();
+        let mut src = RecordingSource::to_writer(inner, Full(false), local).expect("source");
+        let mut buf = [0u8; 8];
+        assert!(src.recv(&mut buf).unwrap().is_some());
+        src.close();
+        let event = src.next_event().expect("reported");
+        assert!(matches!(event, SourceEvent::RecordingFailed(_)), "{event}");
+        assert_eq!(src.next_event(), None, "once");
+        assert!(src.recv(&mut buf).unwrap().is_some());
+    }
+
+    #[test]
     fn a_full_recorder_drops_the_oldest_and_counts_them_without_blocking() {
         /// Passes the global header, then blocks every write until released.
         struct Gate(Arc<AtomicBool>, usize, Shared);
@@ -1572,7 +1728,8 @@ mod tests {
         let out = Shared::default();
         let gate = Gate(open.clone(), 0, out.clone());
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1);
-        let mut rec = PcapRecorder::new(gate, local, 2).expect("recorder");
+        let (tx, events) = channel();
+        let mut rec = PcapRecorder::new(gate, local, 2, tx).expect("recorder");
         for i in 0..10u8 {
             rec.push(&[i], local, None);
         }
@@ -1581,6 +1738,8 @@ mod tests {
         open.store(true, Ordering::Release);
         let dropped = rec.finish();
         assert!((7..=8).contains(&dropped), "dropped {dropped}");
+        let last = events.try_iter().last();
+        assert_eq!(last, Some(SourceEvent::RecordsDropped(dropped)));
         let bytes = std::mem::take(&mut *out.0.lock().unwrap());
         let mut r = crate::pcap::PcapReader::new(&bytes[..]).expect("pcap");
         let mut written = Vec::new();
@@ -1606,7 +1765,7 @@ mod tests {
         let out = Shared::default();
         let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 56301);
         let lidar = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 3), 56300);
-        let mut rec = PcapRecorder::new(out.clone(), local, 64).expect("recorder");
+        let mut rec = PcapRecorder::new(out.clone(), local, 64, channel().0).expect("recorder");
         let start = wall_now_ns();
         let mut sent = Vec::new();
         for i in 0..24u64 {
@@ -1636,7 +1795,7 @@ mod tests {
             times.push(d.ts_ns);
         }
         assert_eq!(times.len(), 24);
-        let (clock, mock) = RobotClock::mock();
+        let (clock, mock) = mock_clock();
         let mut replay = PcapReplaySource::from_reader(io::Cursor::new(bytes), None)
             .expect("replay")
             .paced(clock);
@@ -1666,7 +1825,7 @@ mod tests {
         let frames: Vec<_> = (0u64..10)
             .map(|i| (vec![i as u8], Some(RxStamp::software(1_000 + i * 1_000))))
             .collect();
-        let (clock, mock) = RobotClock::mock();
+        let (clock, mock) = mock_clock();
         let replay = PcapReplaySource::from_reader(io::Cursor::new(record(frames.clone())), None)
             .expect("replay")
             .paced(clock)

@@ -1,8 +1,8 @@
 //! Pure parser for the Livox Mid-360 data-plane UDP protocol.
 //!
 //! No Copper, no I/O, no `unsafe` — just bytes in, typed values out — so it can
-//! be unit-tested anywhere. The Copper source tasks ([`crate::Mid360Lidar`],
-//! [`crate::Mid360Imu`]) wrap a `UdpSocket` around these functions.
+//! be unit-tested anywhere. The Copper source tasks (`Mid360Lidar`,
+//! `Mid360Imu`) wrap a `UdpSocket` around these functions.
 //!
 //! Wire format (Livox Mid-360), all fields **little-endian**, header is
 //! byte-packed (no padding):
@@ -59,7 +59,8 @@ pub const IMU_POSITION_IN_LIDAR_FRAME_M: [f32; 3] = [0.011, 0.023_29, -0.044_12]
 /// `data_type` field — what the `data[]` segment contains.
 // `serde::Serialize` is required because cu29's log macros structurally
 // capture their interpolated arguments (e.g. `warning!("… {:?}", data_type)`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "copper", derive(serde::Serialize))]
 #[non_exhaustive]
 pub enum DataType {
     Imu,
@@ -385,19 +386,12 @@ pub fn classify_data(
 
 /// A CartesianHigh point (millimetre precision): the wire's raw millimetres,
 /// reflectivity (0–255) and tag. Also the compact point of
-/// [`Mid360PointBatch`](crate::Mid360PointBatch) (as `Mid360Point`): 14 bytes
+/// `Mid360PointBatch` (as `Mid360Point`): 14 bytes
 /// of payload, 16 in memory.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
-    bincode::Encode,
-    bincode::Decode,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
 )]
 pub struct CartesianHighPoint {
     pub x_mm: i32,
@@ -481,17 +475,10 @@ pub fn parse_imu(data: &[u8]) -> Result<ImuSample, ParseError> {
 
 /// A per-stream sequence event derived from consecutive `udp_cnt` values.
 /// Logged per packet in the batch messages (as `Mid360Seq`).
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Default,
-    serde::Serialize,
-    serde::Deserialize,
-    bincode::Encode,
-    bincode::Decode,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Serialize, serde::Deserialize, bincode::Encode, bincode::Decode)
 )]
 #[non_exhaustive]
 pub enum SeqEvent {

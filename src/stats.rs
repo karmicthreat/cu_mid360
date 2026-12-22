@@ -11,7 +11,9 @@
 //! fixed 128-entry reservoir sample (see [`RESERVOIR`]); the only non-O(1) work
 //! is one `select_nth_unstable` over that array when a window closes.
 
+#[cfg(feature = "copper")]
 use cu29::bincode::{Decode, Encode};
+#[cfg(feature = "copper")]
 use cu29::prelude::*;
 
 use crate::ingest::{CaptureCounts, RxStamp, RxStampKind};
@@ -90,18 +92,10 @@ impl StatsLimits {
 /// (PTP-synced lidar + PTP-disciplined host/NIC); for an unsynced lidar they are
 /// a large constant (receive clock − device uptime) whose **spread** is still
 /// meaningful.
-#[derive(
-    Default,
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    serde::Serialize,
-    serde::Deserialize,
-    Encode,
-    Decode,
-    Reflect,
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    feature = "copper",
+    derive(serde::Serialize, serde::Deserialize, Encode, Decode, Reflect)
 )]
 pub struct Mid360StreamStats {
     /// Host (copper) time the window opened, ns.

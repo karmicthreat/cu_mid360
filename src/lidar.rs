@@ -19,7 +19,7 @@ use crate::protocol::{
     CartesianHighPoint, HEADER_LEN, Reject, cartesian_high_points, classify_data, point_drop_reason,
 };
 use crate::ratelimit::RateLimiter;
-use crate::source::{TaskSource, parse_ip};
+use crate::source::{TaskSource, log_events, parse_ip};
 use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
 use crate::tracker::{StreamTracker, StreamWatch};
@@ -405,7 +405,7 @@ impl CuSrcTask for Mid360Lidar {
             );
         }
         // Releases the port and finishes a recording; `start()` opens it again.
-        self.source.stop();
+        self.source.stop(ctx);
         debug!(ctx, "mid360 lidar: stopped");
         Ok(())
     }
@@ -421,13 +421,16 @@ impl Mid360Lidar {
         // released as soon as recv returns.
         let mut buf = [0u8; 1500];
         let (first, recv, counts) = match self.source.get() {
-            Some(src) => (
-                // After a start or re-provision, nothing queued before this
-                // cycle (from a capture ring; a socket is left as it is).
-                self.tracker.begin_cycle(src.as_mut()),
-                src.recv(&mut buf),
-                src.capture_counts(),
-            ),
+            Some(src) => {
+                log_events(ctx, "lidar", src.as_mut());
+                (
+                    // After a start or re-provision, nothing queued before this
+                    // cycle (from a capture ring; a socket is left as it is).
+                    self.tracker.begin_cycle(src.as_mut()),
+                    src.recv(&mut buf),
+                    src.capture_counts(),
+                )
+            }
             None => {
                 new_msg.clear_payload();
                 return Ok(());

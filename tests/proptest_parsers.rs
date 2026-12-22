@@ -17,7 +17,6 @@ use cu_mid360::protocol::{
     HEADER_LEN, cartesian_high_points, data_segment, parse_header, parse_imu,
 };
 use cu_mid360::timebase::DeviceClock;
-use cu29::clock::CuTime;
 use proptest::prelude::*;
 
 /// Arbitrary byte buffer up to a couple of MTUs.
@@ -144,7 +143,7 @@ proptest! {
         let mut c = DeviceClock::new();
         let mut prev = 0u64;
         for &d in &device {
-            let mapped = c.map(d, CuTime::from_nanos(host0), true).as_nanos();
+            let mapped = c.map(d, host0, true);
             prop_assert!(mapped >= prev, "mapped {} < prev {}", mapped, prev);
             prev = mapped;
         }
@@ -158,7 +157,7 @@ proptest! {
     ) {
         // Unsynced packets echo host_now exactly and never anchor.
         let mut c = DeviceClock::new();
-        prop_assert_eq!(c.map(device, CuTime::from_nanos(host), false).as_nanos(), host);
+        prop_assert_eq!(c.map(device, host, false), host);
         prop_assert!(!c.is_anchored());
         prop_assert_eq!(c.backward_glitches(), 0);
     }

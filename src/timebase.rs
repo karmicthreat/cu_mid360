@@ -3,8 +3,8 @@
 //! The Mid-360 stamps each packet with a device timestamp (`timestamp_ns`). When
 //! the device is disciplined by PTP/GPS that timestamp is meaningful wall-clock
 //! time; otherwise it is just nanoseconds since power-on. [`DeviceClock`] maps a
-//! device timestamp onto the cu29 host clock ([`CuTime`]) with a **monotonic
-//! clamp**, so downstream consumers never see time run backwards.
+//! device timestamp onto the host clock (any monotonic
+//! nanosecond clock; Copper's in the tasks) with a **monotonic clamp**, so downstream consumers never see time run backwards.
 //!
 //! Two config-selected choices (defaults = the original behaviour):
 //!
@@ -34,12 +34,9 @@
 //! Every mapped (non-`host_now`) value goes through the same non-decreasing
 //! clamp, which counts the device-stamp steps back it absorbs
 //! ([`DeviceClock::backward_glitches`]).
-//! `CuTime` and the raw device timestamp are both `u64` nanoseconds, so deltas
-//! map 1:1 with no unit conversion.
+//! All times are `u64` nanoseconds.
 
 use std::str::FromStr;
-
-use cu29::clock::CuTime;
 
 use crate::ingest::{RxStamp, RxStampKind};
 
@@ -189,7 +186,7 @@ impl MinOffsetFilter {
 /// Default limit on the age of a live software/thread receive stamp: 5 s,
 /// well above the default capture rings' holding times (points 1,024 slots ≈
 /// 0.5 s, IMU 256 ≈ 1.3 s). A task with a larger `ring_slots` raises it (see
-/// [`Mid360Config::rx_max_age_ns`](crate::config::Mid360Config::rx_max_age_ns)).
+/// `Mid360Config::rx_max_age_ns`).
 pub const DEFAULT_RX_MAX_AGE_NS: u64 = 5_000_000_000;
 /// How far after the paired wall-clock reading a receive stamp may be and
 /// still be believed: 100 ms. A batch task reads the wall clock once before
@@ -198,7 +195,7 @@ pub const DEFAULT_RX_MAX_AGE_NS: u64 = 5_000_000_000;
 pub const MAX_RX_FUTURE_NS: u64 = 100_000_000;
 
 /// Wall-clock now, ns since the Unix epoch (0 if the clock is before 1970).
-pub(crate) fn wall_now_ns() -> u64 {
+pub fn wall_now_ns() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -226,6 +223,10 @@ pub(crate) enum RxHost {
     Unusable,
     /// A live wall-clock stamp too old or too far in the future to believe
     /// (a wall-clock step): no evidence at all about its arrival.
+    #[cfg_attr(
+        not(feature = "copper"),
+        allow(dead_code, reason = "used by the Copper tasks")
+    )]
     Implausible,
 }
 
@@ -237,6 +238,10 @@ impl RxHost {
 
 /// How a stream's receive stamps turn into copper time — the one place that
 /// knows which clock each [`RxStampKind`] is in.
+#[cfg_attr(
+    not(feature = "copper"),
+    allow(dead_code, reason = "used by the Copper tasks")
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RxTimebase {
     /// The source is a live socket (not a replay or a script).
@@ -260,6 +265,10 @@ impl Default for RxTimebase {
     }
 }
 
+#[cfg_attr(
+    not(feature = "copper"),
+    allow(dead_code, reason = "used by the Copper tasks")
+)]
 impl RxTimebase {
     /// Copper time of a datagram's receive stamp ([`RxHost::At`]), or why it
     /// cannot be placed:
@@ -278,20 +287,18 @@ impl RxTimebase {
         self,
         rx: Option<RxStamp>,
         replay_lag_ns: Option<u64>,
-        host_now: CuTime,
+        host_now: u64,
         wall_now: impl FnOnce() -> u64,
     ) -> RxHost {
         let Some(rx) = rx else {
             return RxHost::Unusable;
         };
         if !self.live {
-            return RxHost::from_option(
-                replay_lag_ns.map(|lag| host_now.as_nanos().saturating_sub(lag)),
-            );
+            return RxHost::from_option(replay_lag_ns.map(|lag| host_now.saturating_sub(lag)));
         }
         match rx.kind {
             RxStampKind::Software | RxStampKind::Thread => {
-                rx_stamp_within(rx.ns, wall_now(), host_now.as_nanos(), self.max_age_ns)
+                rx_stamp_within(rx.ns, wall_now(), host_now, self.max_age_ns)
                     .map_or(RxHost::Implausible, RxHost::At)
             }
             RxStampKind::Hardware => RxHost::from_option(self.hardware_is_copper.then_some(rx.ns)),
@@ -320,7 +327,7 @@ fn rx_stamp_within(rx_ns: u64, wall_now_ns: u64, host_now_ns: u64, max_age_ns: u
     (age <= max_age_ns).then(|| host_now_ns.saturating_sub(age))
 }
 
-/// Maps Mid-360 device timestamps (ns since the device epoch) onto cu29 host
+/// Maps Mid-360 device timestamps (ns since the device epoch) onto host
 /// time, monotonically. Pure: no I/O, no logging, no allocation.
 ///
 /// Mapping a packet is two steps, which a batch task runs as two passes:
@@ -333,7 +340,7 @@ pub struct DeviceClock {
     synced_mode: SyncedMode,
     unsynced_mode: UnsyncedMode,
     /// `(device_ns0, host0)` captured on the first synced packet (anchor mode).
-    anchor: Option<(u64, CuTime)>,
+    anchor: Option<(u64, u64)>,
     /// Offset estimator for unsynced packets (`min_offset` mode).
     filter: MinOffsetFilter,
     /// The filter's latest estimate of host − device, ns (`min_offset` mode).
@@ -366,10 +373,10 @@ impl DeviceClock {
         }
     }
 
-    /// Map one packet's `device_ns` to host [`CuTime`], given the host clock now
+    /// Map one packet's `device_ns` to host time, ns, given the host clock now
     /// (`host_now`) and whether the packet is clock-synced (PTP/GPS). Same as
     /// [`map_with_rx`](Self::map_with_rx) with no receive time.
-    pub fn map(&mut self, device_ns: u64, host_now: CuTime, is_synced: bool) -> CuTime {
+    pub fn map(&mut self, device_ns: u64, host_now: u64, is_synced: bool) -> u64 {
         self.map_with_rx(device_ns, host_now, None, is_synced)
     }
 
@@ -377,6 +384,10 @@ impl DeviceClock {
     /// time: unsynced packets in `min_offset` mode, and the synced packet that
     /// sets the anchor (`anchor` mode, not yet anchored). Converting a receive
     /// stamp can cost a wall-clock read, so callers skip it otherwise.
+    #[cfg_attr(
+        not(feature = "copper"),
+        allow(dead_code, reason = "used by the Copper tasks")
+    )]
     pub(crate) fn wants_rx(&self, is_synced: bool) -> bool {
         if is_synced {
             self.synced_mode == SyncedMode::Anchor && self.anchor.is_none()
@@ -385,7 +396,7 @@ impl DeviceClock {
         }
     }
 
-    /// Map one packet's `device_ns` to host [`CuTime`].
+    /// Map one packet's `device_ns` to host time, ns.
     ///
     /// * **Unsynced, `host_now`**: returns `host_now` unchanged and does **not**
     ///   touch the anchor or the monotonic clamp.
@@ -403,10 +414,10 @@ impl DeviceClock {
     pub fn map_with_rx(
         &mut self,
         device_ns: u64,
-        host_now: CuTime,
+        host_now: u64,
         rx_host_ns: Option<u64>,
         is_synced: bool,
-    ) -> CuTime {
+    ) -> u64 {
         self.map_rx(
             device_ns,
             host_now,
@@ -420,10 +431,10 @@ impl DeviceClock {
     pub(crate) fn map_rx(
         &mut self,
         device_ns: u64,
-        host_now: CuTime,
+        host_now: u64,
         rx: RxHost,
         is_synced: bool,
-    ) -> CuTime {
+    ) -> u64 {
         self.observe(device_ns, host_now, rx, is_synced);
         self.map_observed(device_ns, host_now, is_synced)
     }
@@ -438,28 +449,22 @@ impl DeviceClock {
     /// drops once better samples exist). An implausible stamp
     /// ([`RxHost::Implausible`]) is no evidence: it feeds nothing once the
     /// filter has an estimate, so it cannot drag the mapping forward.
-    pub(crate) fn observe(
-        &mut self,
-        device_ns: u64,
-        host_now: CuTime,
-        rx: RxHost,
-        is_synced: bool,
-    ) {
+    pub(crate) fn observe(&mut self, device_ns: u64, host_now: u64, rx: RxHost, is_synced: bool) {
         let arrival = match rx {
             RxHost::At(ns) => Some(ns),
-            RxHost::Unusable => Some(host_now.as_nanos()),
+            RxHost::Unusable => Some(host_now),
             RxHost::Implausible => None,
         };
         if is_synced {
             if self.synced_mode == SyncedMode::Anchor && self.anchor.is_none() {
-                let h0 = arrival.map_or(host_now, CuTime::from_nanos);
+                let h0 = arrival.unwrap_or(host_now);
                 self.anchor = Some((device_ns, h0));
             }
         } else if self.unsynced_mode == UnsyncedMode::MinOffset {
             let sample = match arrival {
                 Some(ns) => Some(ns),
                 // Nothing better yet: the cycle's host time, as a last resort.
-                None if self.estimate.is_none() => Some(host_now.as_nanos()),
+                None if self.estimate.is_none() => Some(host_now),
                 None => None,
             };
             if let Some(host_ns) = sample {
@@ -471,19 +476,14 @@ impl DeviceClock {
     /// Map one packet with what has been [`observe`](Self::observe)d so far:
     /// `device_ns` plus the anchor or the current `min_offset` estimate (or
     /// `host_now` in the `host_now` modes), clamped monotonic.
-    pub(crate) fn map_observed(
-        &mut self,
-        device_ns: u64,
-        host_now: CuTime,
-        is_synced: bool,
-    ) -> CuTime {
+    pub(crate) fn map_observed(&mut self, device_ns: u64, host_now: u64, is_synced: bool) -> u64 {
         let mapped_ns = if is_synced {
             match self.synced_mode {
                 SyncedMode::Anchor => {
                     let (d0, h0) = *self.anchor.get_or_insert((device_ns, host_now));
                     // Saturating so an adversarial device_ns can never
                     // underflow/overflow.
-                    h0.as_nanos().saturating_add(device_ns.saturating_sub(d0))
+                    h0.saturating_add(device_ns.saturating_sub(d0))
                 }
                 SyncedMode::Passthrough => device_ns,
                 SyncedMode::HostNow => return host_now,
@@ -494,7 +494,7 @@ impl DeviceClock {
                 UnsyncedMode::MinOffset => match self.estimate {
                     Some(offset) => (i128::from(device_ns) + i128::from(offset))
                         .clamp(0, i128::from(u64::MAX)) as u64,
-                    None => host_now.as_nanos(),
+                    None => host_now,
                 },
             }
         };
@@ -507,7 +507,7 @@ impl DeviceClock {
             self.backward_glitches += 1;
         }
         self.last_ns = mapped_ns.max(self.last_ns);
-        CuTime::from_nanos(self.last_ns)
+        self.last_ns
     }
 
     /// Number of backwards device-clock steps the monotonic clamp has absorbed.
@@ -526,10 +526,8 @@ impl DeviceClock {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cu29::clock::CuTime;
-
-    fn t(ns: u64) -> CuTime {
-        CuTime::from_nanos(ns)
+    fn t(ns: u64) -> u64 {
+        ns
     }
 
     #[test]
@@ -751,7 +749,7 @@ mod tests {
         }
         let mapped: Vec<u64> = devices
             .iter()
-            .map(|&d| c.map_observed(d, now, false).as_nanos())
+            .map(|&d| c.map_observed(d, now, false))
             .collect();
         assert_eq!(mapped, vec![999_040_000, 999_520_000, 1_000_000_000]);
     }
@@ -787,7 +785,7 @@ mod tests {
         ) else {
             panic!("fresh software stamp");
         };
-        assert!(sw <= now.as_nanos() && now.as_nanos() - sw < 1_000_000_000);
+        assert!(sw <= now && now - sw < 1_000_000_000);
         // One older than the limit is implausible.
         assert_eq!(
             live.to_copper(Some(RxStamp::thread(1)), None, now, wall_now_ns),
