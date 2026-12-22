@@ -99,7 +99,6 @@ pub mod facts {
     pub const TOTAL_POINTS: usize = POINT_PACKETS * POINTS_PER_PACKET as usize;
 
     /// Device identity, as advertised in the discovery ACK payload.
-    pub const DEV_TYPE_MID360: u8 = 9;
     pub const LIDAR_SERIAL: &str = "TESTSERIAL0001";
     pub const LIDAR_IP: [u8; 4] = [192, 168, 1, 100];
     pub const LIDAR_CMD_PORT: u16 = 56_100;

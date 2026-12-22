@@ -442,6 +442,33 @@ mod tests {
         }
     }
 
+    /// Packets of 96 points at each rate of the Mid-360L are evenly spaced.
+    #[test]
+    fn no_gap_errors_at_the_mid360l_rates() {
+        for rate in [50_000u64, 80_000, 100_000] {
+            let step_ns = 1_000_000_000 / rate;
+            let interval = u16::try_from(95 * step_ns / 100).unwrap();
+            let mut acc = StreamStatsAccumulator::new(
+                DEFAULT_WINDOW_NS,
+                DEFAULT_STAMP_GAP_TOLERANCE_NS,
+                Some(EXPECTED_DOT_NUM),
+                StatsLimits::default(),
+            );
+            for i in 0..100u16 {
+                let ts = u64::from(i) * 96 * step_ns;
+                let h = Header::for_test(i, ts, 96, interval, false);
+                let seq = if i == 0 {
+                    SeqEvent::First
+                } else {
+                    SeqEvent::Ok
+                };
+                acc.record(ts, &h, seq, None);
+            }
+            let s = acc.poll(2 * DEFAULT_WINDOW_NS).expect("window closed");
+            assert_eq!((s.packets, s.stamp_gap_errors), (100, 0), "{rate} points/s");
+        }
+    }
+
     #[test]
     fn healthy_stream_counts_cleanly() {
         let mut acc = StreamStatsAccumulator::new(

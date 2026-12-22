@@ -65,8 +65,8 @@ fn main() -> std::io::Result<()> {
             );
             let d = control::discover_one_from(host_ip, prefix_len, timeout)?;
             println!(
-                "found: ip={} serial={:?} dev_type=0x{:02X} cmd_port={}",
-                d.ip, d.serial, d.dev_type, d.cmd_port
+                "found: {} ip={} serial={:?} cmd_port={}",
+                d.model, d.ip, d.serial, d.cmd_port
             );
             d.ip
         }

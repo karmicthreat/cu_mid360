@@ -32,6 +32,18 @@ const CMD_PUSH_STATE: u16 = 0x0102;
 /// (the device pushes state at roughly 1 Hz).
 pub const STATE_STALE_NANOS: u64 = 5_000_000_000;
 
+/// Most state frames taken per cycle.
+const STATES_PER_CYCLE: usize = 16;
+
+/// Decode a state push, or say why it is refused.
+fn decode_state(data: &[u8]) -> Result<StateInfo, &'static str> {
+    let frame = parse_frame(data).map_err(|_| "bad frame")?;
+    if frame.cmd_id != CMD_PUSH_STATE {
+        return Err("wrong cmd_id");
+    }
+    parse_state_tlv(frame.payload).map_err(|_| "bad state tlv")
+}
+
 /// Copper message payload: decoded Mid-360 state/health telemetry.
 ///
 /// A fresh payload type (no ABI-frozen inner type, unlike
@@ -86,7 +98,8 @@ impl From<StateInfo> for Mid360HealthStatus {
 }
 
 /// Source task that listens for Mid-360 `0x0102` state-push frames and emits a
-/// [`Mid360HealthStatus`] per frame. Passive: it never sends — the host is
+/// [`Mid360HealthStatus`] with the newest state received since the previous
+/// cycle. Passive: it never sends — the host is
 /// registered as the state destination by the lidar task's bring-up (the
 /// `0x0005` key), or out-of-band via `examples/configure`.
 #[derive(Reflect)]
@@ -185,67 +198,45 @@ impl CuSrcTask for Mid360Health {
             // counts from here (the next push is due within about a second).
             self.last_state_at = Some(ctx.now());
         }
-        // State frames are a 24-byte control header + a 401-byte TLV payload.
-        let mut buf = [0u8; 1024];
-        let recv = match self.source.get() {
-            Some(src) => {
-                log_events(ctx, "health", src.as_mut());
-                src.recv(&mut buf)
-            }
-            None => {
-                new_msg.clear_payload();
-                return Ok(());
-            }
-        };
-        let dg = match recv {
-            Ok(Some(dg)) => dg,
-            Ok(None) => {
-                // No frame this cycle — flag staleness (rate-limited) if the
-                // device has gone quiet, otherwise it's just an idle tick.
-                if is_stale(self.last_state_at, ctx.now()) {
-                    new_msg.metadata.set_status("stale");
-                    if self.stale_rl.allow(ctx.now()) {
-                        warning!(
-                            ctx,
-                            "mid360 health: no state push in >{} s",
-                            STATE_STALE_NANOS / 1_000_000_000
-                        );
-                    }
-                }
-                new_msg.clear_payload();
-                return Ok(());
-            }
-            Err(e) => return Err(CuError::new_with_cause("mid360: state recv", e)),
-        };
-
-        let frame = match parse_frame(dg.data) {
-            Ok(f) => f,
-            Err(_) => {
-                new_msg.metadata.set_status("bad frame");
-                new_msg.clear_payload();
-                return Ok(());
-            }
-        };
-        if frame.cmd_id != CMD_PUSH_STATE {
-            new_msg.metadata.set_status("wrong cmd_id");
+        let Some(src) = self.source.get() else {
             new_msg.clear_payload();
             return Ok(());
-        }
-        let info = match parse_state_tlv(frame.payload) {
-            Ok(info) => info,
-            Err(_) => {
-                if self.parse_rl.allow(ctx.now()) {
-                    warning!(ctx, "mid360 health: malformed 0x0102 state TLV");
-                }
-                new_msg.metadata.set_status("bad state tlv");
-                new_msg.clear_payload();
-                return Ok(());
-            }
         };
-
-        self.last_state_at = Some(ctx.now());
-        new_msg.tov = Tov::Time(ctx.now());
-        new_msg.set_payload(Mid360HealthStatus::from(info));
+        // Some lidars push far more often than this loop may run: keep the
+        // newest state only.
+        let (mut newest, mut refused) = (None, None);
+        src.drain(STATES_PER_CYCLE, &mut |dg| match decode_state(dg.data) {
+            Ok(info) => newest = Some(info),
+            Err(why) => refused = Some(why),
+        })
+        .map_err(|e| CuError::new_with_cause("mid360: state recv", e))?;
+        log_events(ctx, "health", src.as_mut());
+        let now = ctx.now();
+        if let Some(why) = refused {
+            new_msg.metadata.set_status(why);
+            if self.parse_rl.allow(now) {
+                warning!(ctx, "mid360 health: refused a datagram: {}", why);
+            }
+        }
+        if let Some(info) = newest {
+            self.last_state_at = Some(now);
+            new_msg.tov = Tov::Time(now);
+            new_msg.set_payload(Mid360HealthStatus::from(info));
+            return Ok(());
+        }
+        new_msg.clear_payload();
+        if is_stale(self.last_state_at, now) {
+            if refused.is_none() {
+                new_msg.metadata.set_status("stale");
+            }
+            if self.stale_rl.allow(now) {
+                warning!(
+                    ctx,
+                    "mid360 health: no state push in >{} s",
+                    STATE_STALE_NANOS / 1_000_000_000
+                );
+            }
+        }
         Ok(())
     }
 
@@ -339,6 +330,21 @@ mod tests {
         assert_eq!(h.hms_code, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(h.time_offset_ns, -3);
         assert_eq!(h.time_sync_type, 1);
+    }
+
+    #[test]
+    fn each_cycle_emits_the_newest_state() {
+        let push = |state: u8| {
+            let tlv = [1, 0, 0, 0, 0x06, 0x80, 1, 0, state];
+            build_frame(0, CMD_PUSH_STATE, 0, &tlv)
+        };
+        let mut frames: Vec<_> = (1..=5).map(push).collect();
+        frames.push(vec![0; 30]); // refused, and does not hide the good ones
+        let mut task = task_with(frames);
+        let (ctx, _mock) = CuContext::new_mock_clock();
+        let msg = drive_with(&mut task, &ctx);
+        assert_eq!(msg.payload().expect("a state").work_state, 5);
+        assert!(drive_with(&mut task, &ctx).payload().is_none());
     }
 
     #[test]

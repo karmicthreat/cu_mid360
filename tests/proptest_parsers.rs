@@ -14,7 +14,7 @@ use std::net::Ipv4Addr;
 
 use cu_mid360::control::{build_frame, parse_discovery_ack, parse_frame};
 use cu_mid360::protocol::{
-    HEADER_LEN, cartesian_high_points, data_segment, parse_header, parse_imu,
+    HEADER_LEN, LidarModel, cartesian_high_points, data_segment, parse_header, parse_imu,
 };
 use cu_mid360::timebase::DeviceClock;
 use proptest::prelude::*;
@@ -73,8 +73,9 @@ proptest! {
 
     #[test]
     fn parse_discovery_ack_total(buf in proptest::collection::vec(any::<u8>(), 0..512)) {
-        // Biconditional: accepts iff at least the documented 24-byte payload.
-        prop_assert_eq!(parse_discovery_ack(&buf).is_some(), buf.len() >= 24);
+        // Accepts exactly the 24-byte payloads that name a supported model.
+        let supported = buf.len() >= 24 && LidarModel::from_device_type(buf[1]).is_some();
+        prop_assert_eq!(parse_discovery_ack(&buf).is_some(), supported);
     }
 
     // --- accept-path round-trips over structurally valid inputs ------------
@@ -90,7 +91,7 @@ proptest! {
 
     #[test]
     fn parse_discovery_ack_decodes_fields(
-        dev_type in any::<u8>(),
+        dev_type in prop::sample::select(vec![9u8, 35, 41]),
         ip in any::<[u8; 4]>(),
         cmd_port in any::<u16>(),
     ) {
@@ -100,7 +101,7 @@ proptest! {
         p[18..22].copy_from_slice(&ip);
         p[22..24].copy_from_slice(&cmd_port.to_le_bytes());
         let d = parse_discovery_ack(&p).expect("24-byte payload decodes");
-        prop_assert_eq!(d.dev_type, dev_type);
+        prop_assert_eq!(Some(d.model), LidarModel::from_device_type(dev_type));
         prop_assert_eq!(d.ip, Ipv4Addr::from(ip));
         prop_assert_eq!(d.cmd_port, cmd_port);
         prop_assert_eq!(d.serial, "SER0");

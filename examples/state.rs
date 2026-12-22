@@ -100,7 +100,7 @@ fn main() -> std::io::Result<()> {
                 control::DISCOVERY_PORT
             );
             let d = control::discover_one_from(host_ip, prefix_len, ctrl_timeout)?;
-            println!("found: ip={} serial={:?}", d.ip, d.serial);
+            println!("found: {} ip={} serial={:?}", d.model, d.ip, d.serial);
             d.ip
         }
     };

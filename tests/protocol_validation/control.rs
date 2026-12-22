@@ -10,6 +10,7 @@
 use std::net::Ipv4Addr;
 
 use cu_mid360::control::{DEFAULT_CMD_PORT, build_frame, parse_discovery_ack, parse_frame};
+use cu_mid360::protocol::LidarModel;
 
 use crate::capture::{control_datagrams, discovery_datagrams, facts, state_datagrams};
 use crate::crc_oracle::{crc16_ccitt_false, crc32_iso_hdlc};
@@ -78,11 +79,7 @@ fn discovery_ack_decodes_to_the_capture_device() {
         assert_eq!(frame.payload[0], 0, "ACK return code is success");
 
         let lidar = parse_discovery_ack(frame.payload).expect("ACK payload decodes");
-        assert_eq!(
-            lidar.dev_type,
-            facts::DEV_TYPE_MID360,
-            "device type is Mid-360"
-        );
+        assert_eq!(lidar.model, LidarModel::Mid360, "device type is Mid-360");
         assert_eq!(lidar.serial, facts::LIDAR_SERIAL);
         assert_eq!(
             lidar.ip,

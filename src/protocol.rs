@@ -42,19 +42,60 @@ pub const IMU_LEN: usize = 24;
 /// from g to m/s² with this constant ([`ImuSample::acc_mps2`], used by every
 /// IMU output) and leaves the gyro in rad/s as sent. It does not rotate or
 /// translate IMU data: the IMU axes are parallel to the point-cloud axes, and
-/// the IMU sits at [`IMU_POSITION_IN_LIDAR_FRAME_M`] in the point-cloud frame.
+/// the IMU sits at [`LidarModel::imu_position_m`] in the point-cloud frame.
 /// Applying that offset is the localiser's job.
 pub const GRAVITY_MPS2: f32 = 9.806_65;
 
-/// Position of the Mid-360's IMU chip in the point-cloud coordinate frame,
-/// metres (x, y, z) = (11.0, 23.29, −44.12) mm; IMU axes are parallel to the
-/// point-cloud axes (no rotation).
-///
-/// Source: the Livox Mid-360 user manual's IMU section ("the position of the
-/// IMU in the point cloud coordinate system"), as quoted in the Livox-derived
-/// Mid-360 guide at <https://developer.aliyun.com/article/1592459>. The axis statement is in the manual v1.0 (2023.01) p. 17. Not yet checked against the latest
-/// official PDF.
-pub const IMU_POSITION_IN_LIDAR_FRAME_M: [f32; 3] = [0.011, 0.023_29, -0.044_12];
+/// The lidar models this driver supports. They share one protocol and differ in
+/// range, point rate and where the IMU sits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LidarModel {
+    Mid360,
+    Mid360S,
+    Mid360L,
+}
+
+impl LidarModel {
+    /// The model a discovery reply's device type names, if supported.
+    #[must_use]
+    pub const fn from_device_type(dev_type: u8) -> Option<Self> {
+        match dev_type {
+            9 => Some(Self::Mid360),
+            35 => Some(Self::Mid360S),
+            41 => Some(Self::Mid360L),
+            _ => None,
+        }
+    }
+
+    /// Position of the IMU in the point-cloud frame, metres (x, y, z). The IMU's
+    /// axes are parallel to the point cloud's (no rotation).
+    ///
+    /// Source: the Livox user manuals of the
+    /// [Mid-360](https://terra-1-g.djicdn.com/851d20f7b9f64838a34cd02351370894/Livox/Livox_Mid-360_User_Manual_EN.pdf)
+    /// (p. 17),
+    /// [Mid-360S](https://terra-1-g.djicdn.com/65c028cd298f4669a7f0e40e50ba1131/Mid-360S/UM/20260601/Livox_Mid-360s_User_Manual_en.pdf)
+    /// (p. 22) and
+    /// [Mid-360L](https://terra-1-g.djicdn.com/65c028cd298f4669a7f0e40e50ba1131/Mid-360L/UM/20261013/Livox_Mid-360l_User_Manual_en.pdf)
+    /// (p. 21).
+    #[must_use]
+    pub const fn imu_position_m(self) -> [f32; 3] {
+        match self {
+            Self::Mid360 | Self::Mid360S => [0.011, 0.023_29, -0.044_12],
+            Self::Mid360L => [0.023_68, -0.022_05, -0.043_86],
+        }
+    }
+}
+
+impl std::fmt::Display for LidarModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Mid360 => "Mid-360",
+            Self::Mid360S => "Mid-360S",
+            Self::Mid360L => "Mid-360L",
+        })
+    }
+}
 
 /// `data_type` field — what the `data[]` segment contains.
 // `serde::Serialize` is required because cu29's log macros structurally
@@ -705,6 +746,34 @@ mod tests {
         b[24..28].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
         b[28..36].copy_from_slice(&ts_ns.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn models_by_device_type_and_their_imu_positions() {
+        for (dev_type, model, name, mm) in [
+            (9, LidarModel::Mid360, "Mid-360", [11.0, 23.29, -44.12]),
+            (35, LidarModel::Mid360S, "Mid-360S", [11.0, 23.29, -44.12]),
+            (41, LidarModel::Mid360L, "Mid-360L", [23.68, -22.05, -43.86]),
+        ] {
+            assert_eq!(LidarModel::from_device_type(dev_type), Some(model));
+            assert_eq!(model.to_string(), name);
+            for (m, mm) in model.imu_position_m().into_iter().zip(mm) {
+                assert!((m * 1000.0 - mm).abs() < 1e-4_f32, "{name}");
+            }
+        }
+        assert_eq!(LidarModel::from_device_type(1), None, "Mid-40");
+    }
+
+    /// The Mid-360L sends 96 points per packet at 50,000, 80,000 or 100,000
+    /// points/s; the header's `time_interval` (0.1 µs units) spans the 95 gaps.
+    #[test]
+    fn point_spacing_at_the_mid360l_rates() {
+        for rate in [50_000u64, 80_000, 100_000] {
+            let step_ns = 1_000_000_000 / rate;
+            let interval = u16::try_from(95 * step_ns / 100).expect("fits the field");
+            let h = Header::for_test(0, 0, 96, interval, false);
+            assert_eq!(h.point_step_ns(), step_ns, "{rate} points/s");
+        }
     }
 
     #[test]

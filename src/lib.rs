@@ -1,7 +1,7 @@
 //! # cu_mid360
 //!
-//! A driver for the **Livox Mid-360** lidar: point cloud, built-in IMU and
-//! health, over the lidar's UDP protocol.
+//! A driver for the **Livox Mid-360**, Mid-360S and Mid-360L lidars: point cloud, built-in IMU and
+//! health, over their UDP protocol.
 //!
 //! It can be used in two ways:
 //!
@@ -99,7 +99,7 @@ pub use ingest::{
     AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,
     RecordingSource, RxStamp, RxStampKind, RxTimestamping, ScriptedSource, SourceEvent,
 };
-pub use protocol::StateInfo;
+pub use protocol::{LidarModel, StateInfo};
 pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
 pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};
 

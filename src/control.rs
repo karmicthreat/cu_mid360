@@ -44,6 +44,7 @@ use std::time::{Duration, Instant};
 use crc::{CRC_16_IBM_3740, CRC_32_ISO_HDLC, Crc};
 
 use crate::ingest::is_no_data;
+use crate::protocol::LidarModel;
 
 const CRC16: Crc<u16> = Crc::<u16>::new(&CRC_16_IBM_3740); // CCITT-FALSE
 const CRC32: Crc<u32> = Crc::<u32>::new(&CRC_32_ISO_HDLC); // IEEE / zlib
@@ -57,11 +58,6 @@ const SENDER_HOST: u8 = 0x00;
 
 const CMD_DISCOVERY: u16 = 0x0000;
 const CMD_PARAM_CONFIG: u16 = 0x0100;
-
-/// Livox device-type codes this driver accepts (from the discovery ACK). The
-/// Mid-360 and its Mid-360S sibling share this UDP data/control protocol; other Livox devices are rejected.
-const DEV_TYPE_MID360: u8 = 9;
-const DEV_TYPE_MID360S: u8 = 35;
 
 /// State/health-push host-IP config (`0x0005`). Tells the lidar where to push `0x0102` frames.
 const KEY_STATE_HOST_IP: u16 = 0x0005;
@@ -187,13 +183,13 @@ pub fn parse_frame(buf: &[u8]) -> Result<Frame<'_>, ParseFrameError> {
 
 // --- discovery -------------------------------------------------------------
 
-/// A discovered Mid-360.
+/// A discovered lidar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DiscoveredLidar {
     pub ip: Ipv4Addr,
+    pub model: LidarModel,
     pub serial: String,
-    pub dev_type: u8,
     pub cmd_port: u16,
 }
 
@@ -203,12 +199,13 @@ pub struct DiscoveredLidar {
 ///
 /// Payload layout (little-endian): `ret(1) dev_type(1) serial[16] ip[4]
 /// cmd_port(2)`. The lidar's IP is taken from this payload, **not** from the
-/// UDP source address. Returns `None` if the payload is shorter than 24 bytes.
+/// UDP source address. Returns `None` if the payload is shorter than 24 bytes or
+/// names a model this driver does not support.
 pub fn parse_discovery_ack(p: &[u8]) -> Option<DiscoveredLidar> {
     if p.len() < 24 {
         return None;
     }
-    let dev_type = p[1];
+    let model = LidarModel::from_device_type(p[1])?;
     let serial = String::from_utf8_lossy(&p[2..18])
         .trim_end_matches('\0')
         .to_string();
@@ -216,14 +213,13 @@ pub fn parse_discovery_ack(p: &[u8]) -> Option<DiscoveredLidar> {
     let cmd_port = u16::from_le_bytes([p[22], p[23]]);
     Some(DiscoveredLidar {
         ip,
+        model,
         serial,
-        dev_type,
         cmd_port,
     })
 }
 
-/// Decide whether a received frame is a usable Mid-360 (or Mid-360S) discovery
-/// ACK and decode it. Rejects non-discovery / non-ACK frames, a non-zero
+/// Decide whether a received frame is a usable discovery ACK and decode it. Rejects non-discovery / non-ACK frames, a non-zero
 /// discovery return code, an unsupported device type, and unparseable payloads —
 /// so a mixed network or an error reply can't latch the wrong device.
 fn accept_discovery(frame: &Frame<'_>) -> Option<DiscoveredLidar> {
@@ -231,7 +227,6 @@ fn accept_discovery(frame: &Frame<'_>) -> Option<DiscoveredLidar> {
         && frame.cmd_type == TYPE_ACK
         && frame.payload.first() == Some(&0) // ret == 0 (success)
         && let Some(lidar) = parse_discovery_ack(frame.payload)
-        && (lidar.dev_type == DEV_TYPE_MID360 || lidar.dev_type == DEV_TYPE_MID360S)
     {
         Some(lidar)
     } else {
@@ -254,7 +249,7 @@ fn subnet_broadcast(ip: Ipv4Addr, prefix_len: u8) -> Ipv4Addr {
 }
 
 /// Send the discovery query to each address in `dsts` and return the first
-/// Mid-360 (or Mid-360S) that answers. Shared by [`discover_one`] and
+/// supported lidar that answers. Shared by [`discover_one`] and
 /// [`discover_one_from`].
 ///
 /// The socket is bound to `0.0.0.0` deliberately: the Mid-360 answers a discovery
@@ -332,7 +327,7 @@ fn discover_impl(dsts: &[Ipv4Addr], timeout: Duration) -> io::Result<DiscoveredL
 }
 
 /// Broadcast a discovery query (the limited broadcast `255.255.255.255`) and
-/// return the first Mid-360 (or Mid-360S) that answers. Assumes a single lidar.
+/// return the first supported lidar that answers. Assumes a single lidar.
 ///
 /// On a **multi-homed host** (e.g. Wi-Fi + the lidar's ethernet) the limited
 /// broadcast egresses the default-route interface, which may not be the lidar's —
@@ -702,12 +697,13 @@ mod tests {
             })
             .is_some()
         }
-        assert!(accepted(TYPE_ACK, 0, DEV_TYPE_MID360));
-        assert!(accepted(TYPE_ACK, 0, DEV_TYPE_MID360S));
+        assert!(accepted(TYPE_ACK, 0, 9));
+        assert!(accepted(TYPE_ACK, 0, 35));
+        assert!(accepted(TYPE_ACK, 0, 41));
         // An error reply, another Livox model (Mid-40 = 1), and a request.
-        assert!(!accepted(TYPE_ACK, 1, DEV_TYPE_MID360));
+        assert!(!accepted(TYPE_ACK, 1, 9));
         assert!(!accepted(TYPE_ACK, 0, 0x01));
-        assert!(!accepted(TYPE_REQ, 0, DEV_TYPE_MID360));
+        assert!(!accepted(TYPE_REQ, 0, 9));
     }
 
     /// The replies a real Mid-360 sent to `set_host_destination` (sequence 1)
@@ -872,7 +868,7 @@ mod tests {
         p[22..24].copy_from_slice(&56100u16.to_le_bytes());
         let d = parse_discovery_ack(&p).unwrap();
         assert_eq!(d.ip, Ipv4Addr::new(192, 168, 1, 100));
-        assert_eq!(d.dev_type, 0x09);
+        assert_eq!(d.model, LidarModel::Mid360);
         assert_eq!(d.cmd_port, 56100);
         assert_eq!(d.serial, "3GGD");
     }
