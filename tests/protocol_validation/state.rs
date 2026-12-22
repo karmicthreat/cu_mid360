@@ -47,7 +47,7 @@ fn state_tlv_is_flat_and_consumes_every_frame_exactly() {
         let reserved = u16::from_le_bytes([frame.payload[2], frame.payload[3]]);
         assert_eq!(key_num, facts::STATE_KEY_NUM, "key_num = 30");
         assert_eq!(reserved, 0, "reserved u16 is zero");
-        let (entries, consumed) = flat_walk(&frame.payload);
+        let (entries, consumed) = flat_walk(frame.payload);
         assert_eq!(entries, facts::STATE_KEY_NUM as usize, "30 flat entries");
         assert_eq!(
             consumed,
@@ -56,7 +56,7 @@ fn state_tlv_is_flat_and_consumes_every_frame_exactly() {
         );
 
         // The driver's parser agrees and decodes the telemetry.
-        let info = parse_state_tlv(&frame.payload).expect("state TLV decodes");
+        let info = parse_state_tlv(frame.payload).expect("state TLV decodes");
         assert_eq!(info.work_state, 1, "work_state (0x8006) = normal/sampling");
         assert!(
             (7000..7400).contains(&info.core_temp_centideg),
@@ -94,7 +94,7 @@ fn state_tlv_rejects_a_truncated_payload() {
     );
     // Sanity: the full payload is fine.
     assert_ne!(
-        parse_state_tlv(&frame.payload).unwrap(),
+        parse_state_tlv(frame.payload).unwrap(),
         StateInfo::default(),
         "the full frame decodes to non-default telemetry",
     );

@@ -231,7 +231,7 @@ impl CuSrcTask for Mid360Health {
             new_msg.clear_payload();
             return Ok(());
         }
-        let info = match parse_state_tlv(&frame.payload) {
+        let info = match parse_state_tlv(frame.payload) {
             Ok(info) => info,
             Err(_) => {
                 if self.parse_rl.allow(ctx.now()) {

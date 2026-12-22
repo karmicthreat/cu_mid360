@@ -13,7 +13,7 @@ use cu29::prelude::*;
 
 use crate::capture::Stream;
 use crate::config::{Mid360Config, parse_bind};
-use crate::control;
+use crate::control::{self, Applied, ConfigureOptions, HostEndpoints};
 use crate::ingest::PacketSource;
 use crate::protocol::{
     CartesianHighPoint, HEADER_LEN, Reject, cartesian_high_points, classify_data, point_drop_reason,
@@ -41,7 +41,7 @@ const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
 const SELF_HEAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Per-command timeout for the graceful stop-streaming on shutdown. Short on
-/// purpose: a missed WAKEUP ACK is harmless and `stop()` runs on the sequential
+/// purpose: a missed reply is harmless and `stop()` runs on the sequential
 /// `stop_all_tasks` shutdown path, so an unreachable lidar shouldn't hang Ctrl-C
 /// for the full self-heal budget.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -55,7 +55,7 @@ const EXPECTED_DOT_NUM: u16 = 96;
 /// any normal jitter.
 const STALL_TIMEOUT_NANOS: u64 = 2_000_000_000;
 /// Minimum spacing between stall self-heal attempts. Kept safely above the
-/// self-heal's worst-case blocking time (~4 s) so attempts
+/// self-heal's worst-case blocking time (3 s) so attempts
 /// never run back-to-back — the copperlist's blocked duty cycle stays well under
 /// 50% even against a fully dead lidar.
 const STALL_RETRY_NANOS: u64 = 10_000_000_000;
@@ -216,21 +216,23 @@ impl Mid360Lidar {
         let point_port = parse_bind(&self.cfg.point_bind)?.port();
         let imu_port = parse_bind(&self.cfg.imu_bind)?.port();
         let state_port = parse_bind(&self.cfg.state_bind)?.port();
-        // Prefer an already-known IP (from config or a prior provision) so a
-        // self-heal re-provision skips broadcast discovery entirely.
-        let ip = control::configure(
-            host_ip,
+        let host = HostEndpoints {
+            ip: host_ip,
             point_port,
             imu_port,
             state_port,
-            self.known_lidar_ip,
-            self.cfg.host_prefix_len,
-            self.cfg.cmd_port,
-            self.cfg.start_streaming,
-            self.cfg.enable_imu,
-            timeout,
-        )?;
+        };
+        let mut o = ConfigureOptions::new(host);
+        // An already known IP (from the config or an earlier provision) skips
+        // the discovery.
+        o.lidar_ip = self.known_lidar_ip;
+        o.host_prefix_len = self.cfg.host_prefix_len;
+        o.cmd_port = self.cfg.cmd_port;
+        o.start = self.cfg.start_streaming;
+        o.enable_imu = self.cfg.enable_imu;
+        let (ip, applied) = control::configure(&o, timeout)?;
         self.known_lidar_ip = Some(ip);
+        warn_if_reboot_needed("the configuration", applied);
         debug!(
             "mid360: configured lidar {} -> host {} (point {}, imu {}, state {})",
             ip, host_ip, point_port, imu_port, state_port
@@ -271,14 +273,13 @@ impl Mid360Lidar {
                 return;
             };
             self.source.pin(ip);
-            if let Err(e) =
-                control::start_streaming(ip, self.cfg.cmd_port, self.cfg.enable_imu, timeout)
-            {
-                warning!(
+            match control::start_streaming(ip, self.cfg.cmd_port, self.cfg.enable_imu, timeout) {
+                Ok(applied) => warn_if_reboot_needed("the start", applied),
+                Err(e) => warning!(
                     ctx,
                     "mid360: start-streaming failed (continuing): {}",
                     e.to_string()
-                );
+                ),
             }
         }
     }
@@ -305,10 +306,10 @@ impl Mid360Lidar {
     /// `configure()` (rate-limited to [`STALL_RETRY_NANOS`]). Only the provisioning
     /// owner self-heals — a passive listener has no host IP to act on.
     ///
-    /// **This blocks the copper loop.** Each command waits up to
-    /// [`SELF_HEAL_TIMEOUT`] plus one socket timeout (~1.3 s): about 3 s when the
-    /// lidar's IP is known, about 4 s when it must also be discovered. It runs
-    /// only on a stream that is already dead, at most every [`STALL_RETRY_NANOS`].
+    /// **This blocks the copper loop**, for up to [`SELF_HEAL_TIMEOUT`] (1 s) per
+    /// unanswered step: 1 s when the lidar's IP is known but it does not answer,
+    /// at most 3 s when it is found and then stops answering. It runs only on a
+    /// stream that is already dead, at most every [`STALL_RETRY_NANOS`].
     fn maybe_self_heal(&mut self, ctx: &CuContext, now: CuTime) {
         if !should_self_heal(
             self.provisions(),
@@ -350,6 +351,16 @@ impl Mid360Lidar {
     }
 }
 
+/// Tell the user when the lidar keeps `what` for after its next restart.
+fn warn_if_reboot_needed(what: &str, applied: Applied) {
+    if applied == Applied::AfterReboot {
+        warning!(
+            "mid360 lidar: {} takes effect after the lidar restarts; power-cycle it",
+            what
+        );
+    }
+}
+
 /// Decide whether the stall watchdog should fire this cycle, and (as a side
 /// effect) consume a rate-limiter token if so. Pure decision logic, factored out
 /// of [`Mid360Lidar::maybe_self_heal`] so it can be unit-tested without the
@@ -387,7 +398,7 @@ impl CuSrcTask for Mid360Lidar {
         // If this task started the lidar, best-effort tell it to
         // stop sampling so it doesn't keep blasting UDP at a host port we're about
         // to release. Blocking is acceptable here (the hot loop is done); bounded by
-        // SHUTDOWN_TIMEOUT (short — a missed WAKEUP ACK is harmless).
+        // SHUTDOWN_TIMEOUT (short: a missed reply is harmless).
         if let Some(ip) = self.stop_target()
             && let Err(e) = control::stop_streaming(ip, self.cfg.cmd_port, SHUTDOWN_TIMEOUT)
         {

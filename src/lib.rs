@@ -92,7 +92,8 @@ pub mod timebase;
 
 pub use capture::{CaptureOptions, CaptureSource, Stream};
 pub use control::{
-    DiscoveredLidar, configure, discover_one, set_host_destination, start_streaming, stop_streaming,
+    Applied, ConfigureOptions, DiscoveredLidar, HostEndpoints, configure, discover_one,
+    set_host_destination, start_streaming, stop_streaming,
 };
 pub use ingest::{
     AfInetSource, CaptureCounts, Datagram, Drained, PacketSource, PcapReplaySource,

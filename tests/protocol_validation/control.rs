@@ -29,7 +29,7 @@ fn parse_frame_accepts_every_real_control_frame() {
         assert_eq!(frame.cmd_type, p[10]);
         // Parsed payload is exactly the bytes after the 24-byte header.
         let length = u16::from_le_bytes([p[2], p[3]]) as usize;
-        assert_eq!(frame.payload.as_slice(), &p[HEADER_LEN..length]);
+        assert_eq!(frame.payload, &p[HEADER_LEN..length]);
         n += 1;
     }
     assert_eq!(n, facts::CONTROL_FRAMES);
@@ -77,7 +77,7 @@ fn discovery_ack_decodes_to_the_capture_device() {
         assert_eq!(frame.cmd_type, facts::TYPE_ACK, "discovery reply is an ACK");
         assert_eq!(frame.payload[0], 0, "ACK return code is success");
 
-        let lidar = parse_discovery_ack(&frame.payload).expect("ACK payload decodes");
+        let lidar = parse_discovery_ack(frame.payload).expect("ACK payload decodes");
         assert_eq!(
             lidar.dev_type,
             facts::DEV_TYPE_MID360,
@@ -136,7 +136,7 @@ fn build_frame_roundtrips_and_agrees_with_the_crc_oracle() {
     assert_eq!(parsed.seq, 0x1234_5678);
     assert_eq!(parsed.cmd_id, 0x0100);
     assert_eq!(parsed.cmd_type, 0);
-    assert_eq!(parsed.payload.as_slice(), payload);
+    assert_eq!(parsed.payload, payload);
 
     // Empty-payload frame: CRC-32 must be 0 (the driver's documented rule).
     let empty = build_frame(0, 0x0000, 0, &[]);

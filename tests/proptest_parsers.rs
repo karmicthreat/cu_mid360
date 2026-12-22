@@ -12,7 +12,7 @@
 
 use std::net::Ipv4Addr;
 
-use cu_mid360::control::{parse_discovery_ack, parse_frame};
+use cu_mid360::control::{build_frame, parse_discovery_ack, parse_frame};
 use cu_mid360::protocol::{
     HEADER_LEN, cartesian_high_points, data_segment, parse_header, parse_imu,
 };
@@ -24,9 +24,7 @@ fn bytes() -> impl Strategy<Value = Vec<u8>> {
     proptest::collection::vec(any::<u8>(), 0..2048)
 }
 
-/// A structurally valid 24-byte-header control frame (SOF + a `length` field
-/// that names the real size) plus its fields, so the *validated* parse path and
-/// payload slice are actually reached.
+/// A valid control frame and its fields, so the accept path is reached.
 fn well_formed_frame() -> impl Strategy<Value = (Vec<u8>, u32, u16, u8, Vec<u8>)> {
     (
         any::<u32>(),
@@ -35,14 +33,7 @@ fn well_formed_frame() -> impl Strategy<Value = (Vec<u8>, u32, u16, u8, Vec<u8>)
         proptest::collection::vec(any::<u8>(), 0..512),
     )
         .prop_map(|(seq, cmd_id, cmd_type, payload)| {
-            let total = (24 + payload.len()) as u16;
-            let mut buf = vec![0u8; 24];
-            buf[0] = 0xAA; // SOF
-            buf[2..4].copy_from_slice(&total.to_le_bytes());
-            buf[4..8].copy_from_slice(&seq.to_le_bytes());
-            buf[8..10].copy_from_slice(&cmd_id.to_le_bytes());
-            buf[10] = cmd_type;
-            buf.extend_from_slice(&payload);
+            let buf = build_frame(seq, cmd_id, cmd_type, &payload);
             (buf, seq, cmd_id, cmd_type, payload)
         })
 }
@@ -94,7 +85,7 @@ proptest! {
         prop_assert_eq!(frame.seq, seq);
         prop_assert_eq!(frame.cmd_id, cmd_id);
         prop_assert_eq!(frame.cmd_type, cmd_type);
-        prop_assert_eq!(frame.payload, payload);
+        prop_assert_eq!(frame.payload, &payload[..]);
     }
 
     #[test]

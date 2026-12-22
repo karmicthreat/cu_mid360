@@ -19,7 +19,7 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::time::{Duration, Instant};
 
-use cu_mid360::control::{self, parse_frame};
+use cu_mid360::control::{self, HostEndpoints, parse_frame};
 use cu_mid360::protocol::{StateInfo, parse_state_tlv};
 
 /// `cmd_id` of the lidar's state push.
@@ -108,15 +108,13 @@ fn main() -> std::io::Result<()> {
     // Register this host as the point/IMU/state destination so the device pushes
     // 0x0102 frames to us. Best-effort: if it fails the device may already be
     // provisioned (e.g. via Viewer), so we still try to listen.
-    if let Err(e) = control::set_host_destination(
-        lidar,
-        control::DEFAULT_CMD_PORT,
-        host_ip,
-        56301,
-        56401,
+    let host = HostEndpoints {
         state_port,
-        ctrl_timeout,
-    ) {
+        ..HostEndpoints::new(host_ip)
+    };
+    if let Err(e) =
+        control::set_host_destination(lidar, control::DEFAULT_CMD_PORT, &host, ctrl_timeout)
+    {
         eprintln!("warning: set_host_destination failed (listening anyway): {e}");
     } else {
         println!("registered host {host_ip} as state destination (:{state_port})");
@@ -149,7 +147,7 @@ fn main() -> std::io::Result<()> {
             Ok((n, _src)) => {
                 if let Ok(frame) = parse_frame(&buf[..n])
                     && frame.cmd_id == CMD_PUSH_STATE
-                    && let Ok(info) = parse_state_tlv(&frame.payload)
+                    && let Ok(info) = parse_state_tlv(frame.payload)
                 {
                     frames += 1;
                     println!("0x0102 state frame #{frames}:");

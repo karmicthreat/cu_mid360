@@ -15,7 +15,7 @@
 use std::net::Ipv4Addr;
 use std::time::Duration;
 
-use cu_mid360::control;
+use cu_mid360::control::{self, Applied, HostEndpoints};
 
 fn main() -> std::io::Result<()> {
     let raw: Vec<String> = std::env::args().skip(1).collect();
@@ -72,22 +72,25 @@ fn main() -> std::io::Result<()> {
         }
     };
 
-    control::set_host_destination(
-        lidar,
-        control::DEFAULT_CMD_PORT,
-        host_ip,
+    let host = HostEndpoints {
+        ip: host_ip,
         point_port,
         imu_port,
         state_port,
-        timeout,
-    )?;
+    };
+    let port = control::DEFAULT_CMD_PORT;
+    if control::set_host_destination(lidar, port, &host, timeout)? == Applied::AfterReboot {
+        println!("the lidar uses the destination after its next restart");
+    }
     println!(
         "destination set -> host {host_ip}  (point :{point_port}, imu :{imu_port}, state :{state_port})"
     );
 
     if start {
-        control::start_streaming(lidar, control::DEFAULT_CMD_PORT, true, timeout)?;
-        println!("work mode = normal: streaming started");
+        match control::start_streaming(lidar, port, true, timeout)? {
+            Applied::Now => println!("work mode = normal: streaming started"),
+            Applied::AfterReboot => println!("the lidar starts after its next restart"),
+        }
     } else {
         println!("(pass --start to also begin streaming)");
     }
