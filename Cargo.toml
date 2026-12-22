@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.98"
 authors = ["Richard Nienhuis"]
 license = "Apache-2.0"
-description = "Copper (cu29) driver for the Livox Mid-360 lidar: point cloud, IMU and health over UDP."
+description = "Driver for the Livox Mid-360, Mid-360S and Mid-360L lidars (point cloud, IMU, health), for Copper (cu29) or on its own."
 keywords = ["copper", "cu29", "livox", "mid360", "lidar"]
 categories = ["science::robotics", "hardware-support"]
 repository = "https://github.com/karmicthreat/cu_mid360"
@@ -15,6 +15,7 @@ exclude = ["tests/", ".github/"]
 kind = "source"
 domains = ["sensor/lidar", "sensor/imu"]
 environments = ["host"]
+host_os = ["linux", "macos"]
 
 [features]
 default = ["copper"]

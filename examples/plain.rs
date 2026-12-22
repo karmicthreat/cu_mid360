@@ -54,6 +54,9 @@ fn main() -> std::io::Result<()> {
         }
         if report.elapsed() >= Duration::from_secs(1) {
             let c = source.capture_counts();
+            if points == 0 {
+                nearest_mm = 0;
+            }
             println!(
                 "{points} points, {lost} packets lost, nearest {nearest_mm} mm, last t0 {last_ns} ns, ring drops {}, kernel drops {}",
                 c.ring_dropped, c.kernel_dropped

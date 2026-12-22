@@ -1,25 +1,32 @@
 # cu_mid360
 
-A [Copper](https://github.com/copper-project/copper-rs) driver for the **Livox
-Mid-360** lidar: point cloud, built-in IMU and device health over UDP. Pure Rust,
-no `unsafe`, no vendor SDK. Runs on Linux and macOS with Copper 1.4 and Rust 1.98
-or later.
+A driver for the **Livox Mid-360**, **Mid-360S** and **Mid-360L** lidars: point
+cloud, built-in IMU and device health over UDP. Pure Rust, no `unsafe`, no vendor
+library. Runs on Linux and macOS with Rust 1.98 or later.
+
+Use it with [Copper](https://github.com/copper-project/copper-rs) 1.4 (the
+default), or on its own.
+
+## Status
+
+- Tested on a real Mid-360: points, IMU, discovery and setup.
+- **Not yet tested on a real Mid-360S or Mid-360L.** They use the same protocol,
+  and support for them follows Livox's documents. There is a report of a Mid-360S
+  that sends data but answers no commands; if yours does that,
+  [set it up another way](#set-up-the-lidar) and only listen.
+- Not yet tested on any real lidar: motor speed and point rate, stopping the
+  stream, the batch tasks and capture threads, PTP-synced time, hardware receive
+  timestamps, and recovery from a stalled stream.
+- One lidar per network. Only the CartesianHigh point format is supported.
+
+## Use with Copper
 
 | Task | Output |
 |---|---|
 | `Mid360Lidar` | `Mid360PointCloud` (a `PointCloudSoa<96>`), one packet per cycle |
 | `Mid360Imu` | `cu_sensor_payloads::ImuPayload`, one sample per cycle |
-| `Mid360Health` | `Mid360HealthStatus`: work state, temperature, fault codes, time sync |
+| `Mid360Health` | `Mid360HealthStatus`: work state, temperature, fault codes, time sync, and motor speed and point rate if the lidar sends them |
 | `Mid360PointBatchSource`, `Mid360ImuBatchSource` | **Experimental.** Everything received since the last cycle |
-
-## Status
-
-- Tested on a real Mid-360: points, IMU, discovery and setup.
-- Not yet tested on a real lidar: the batch tasks and capture threads, PTP-synced
-  time, hardware receive timestamps, and recovery from a stalled stream.
-- One lidar per network. Only the CartesianHigh point format is supported.
-
-## Use
 
 ```toml
 [dependencies]
@@ -41,20 +48,55 @@ cnx: [
 ],
 ```
 
-The lidar sends about 2,083 point packets and 200 IMU samples a second.
+A Mid-360 sends about 2,083 point packets and 200 IMU samples a second.
 `Mid360Lidar` and `Mid360Imu` read one per cycle, so a slower loop falls behind.
 Use the batch tasks for that.
 
+The tasks can be stopped and started again. A stop closes the socket and finishes
+the recording.
+
+## Use without Copper
+
+```toml
+[dependencies]
+cu_mid360 = { git = "https://github.com/karmicthreat/cu_mid360", default-features = false }
+```
+
+This gives you the packet parser, the capture thread, recording and replay, the
+lidar commands, clock mapping and statistics.
+[`examples/plain.rs`](examples/plain.rs) uses most of them, and runs on the
+recording in this repository:
+
+```sh
+cargo run --release --no-default-features --example plain -- tests/data/mid360.pcap
+```
+
+It logs nothing. Problems that do not stop a source, such as a refused thread
+priority or a failed recording, come from `PacketSource::next_event()`.
+
+## IMU position
+
+`LidarModel::imu_position_m()` gives the position of the IMU in the point cloud's
+frame, from the Livox user manuals. The axes of the two are parallel.
+
+| Model | x, y, z (mm) |
+|---|---|
+| Mid-360, Mid-360S | 11.0, 23.29, −44.12 |
+| Mid-360L | 23.68, −22.05, −43.86 |
+
 ## Set up the lidar
 
-The Mid-360 sends data only to the host it was told to use. Give this machine a
+The lidar sends data only to the host it was told to use. Give this machine a
 static IP on the lidar's subnet (the factory address is `192.168.1.1xx`), then do
 one of these:
 
 - Set `host_ip` and `auto_configure` on the lidar task, as above. It finds the
   lidar and sets it up at start.
 - Run the example: `cargo run --example configure -- 192.168.1.5 56301 56401 --start`
-- Set the destination in Livox Viewer 2. The tasks then only listen.
+- Set the destination in Livox Viewer 2.
+
+With the last two, leave `auto_configure` off: the tasks then only listen, and send
+the lidar nothing.
 
 To check the data without Copper: `cargo run --example dump -- 0.0.0.0:56301 0.0.0.0:56401`
 
@@ -63,8 +105,14 @@ UDP 56301 (points), 56401 (IMU), 56201 (health) and 56000 (discovery), and sends
 56100 (commands).
 
 **Stalled stream.** With `auto_configure`, the lidar task sets the lidar up again
-after 2 seconds without points. This blocks the Copper loop for up to about 4
-seconds, at most once every 10 seconds.
+after 2 seconds without points. This blocks the Copper loop, at most once every 10
+seconds: for about 1 second if the lidar does not answer, and up to 3 seconds if
+it also has to be found again and then stops answering.
+
+**Motor speed and point rate.** With `auto_configure`, `motor_speed` and
+`point_rate` are sent once, at start. If the lidar rejects one, the task logs it
+and goes on. The original Mid-360 has neither setting. The lidar may need a restart
+before a setting takes effect; the log then says so.
 
 ## Batch tasks (experimental)
 
@@ -86,7 +134,7 @@ A point batch log is about 2 MB/s.
 
 ## Configuration
 
-Every key is optional.
+Every key is optional. A value of the wrong type or out of range is an error at start.
 
 ### Connection
 
@@ -102,6 +150,8 @@ Every key is optional.
 | `auto_configure` | `false` | on start: discover + set this host as the point/IMU destination |
 | `start_streaming` | `false` | also send the work-mode "start" command |
 | `enable_imu` | `true` | request IMU data when configuring/starting |
+| `motor_speed` | *(left as it is)* | `normal`, `low` (Mid-360S; Livox's documents disagree about the Mid-360L) or `high` (Mid-360L). Needs `auto_configure` |
+| `point_rate` | *(left as it is)* | `50000`, `80000` or `100000` points per second (Mid-360L). Needs `auto_configure` |
 
 ### Time
 
@@ -145,9 +195,12 @@ A window that breaks a limit logs a warning.
 | `replay_pcap` | *(none)* | read from this pcap file, not the network. A replay never sends commands to a lidar |
 | `replay_pace` | `false` | replay at the recorded speed, not one datagram per cycle |
 
+A recording is a normal pcap file. Receive timestamps are kept in a trailer after
+each packet; its layout may still change, so do not rely on it in other programs.
+
 ## Protocol
 
-[Livox Mid-360 communication protocol](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/mid360/livox_eth_protocol_mid360.html)
+[Livox communication protocol for the Mid-360, Mid-360S and Mid-360L](https://livox-wiki-en.readthedocs.io/en/latest/tutorials/new_product/mid360/livox_eth_protocol_mid360.html)
 
 ## License
 

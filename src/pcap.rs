@@ -34,7 +34,7 @@
 //! a record with the MAC tag but no trailer (written before the trailer
 //! existed, or by [`PcapWriter::write_udp`]) reports the MAC's kind at the
 //! record time; any other capture (a Wireshark capture of the lidar) reports
-//! software stamps at the record time.
+//! software stamps at the record time. The trailer's layout may still change.
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};

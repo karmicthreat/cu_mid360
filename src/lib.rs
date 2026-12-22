@@ -1,7 +1,7 @@
 //! # cu_mid360
 //!
-//! A driver for the **Livox Mid-360**, Mid-360S and Mid-360L lidars: point cloud, built-in IMU and
-//! health, over their UDP protocol.
+//! A driver for the **Livox Mid-360**, **Mid-360S** and **Mid-360L** lidars:
+//! point cloud, built-in IMU and health, over their UDP protocol.
 //!
 //! It can be used in two ways:
 //!
