@@ -1,16 +1,14 @@
 //! Mid-360 built-in IMU source task.
 
-use std::net::{Ipv4Addr, SocketAddr};
-
 use cu_sensor_payloads::ImuPayload;
 use cu29::prelude::*;
 
 use crate::capture::Stream;
 use crate::config::Mid360Config;
-use crate::control;
-use crate::ingest::{PacketSource, open_source};
+use crate::ingest::PacketSource;
 use crate::protocol::{HEADER_LEN, Reject, classify_data, imu_drop_reason, parse_imu};
 use crate::ratelimit::RateLimiter;
+use crate::source::TaskSource;
 use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
 use crate::tracker::{StreamTracker, StreamWatch};
@@ -33,8 +31,12 @@ pub use batch::Mid360ImuBatchSource;
 #[derive(Reflect)]
 pub struct Mid360Imu {
     #[reflect(ignore)]
-    source: Option<Box<dyn PacketSource>>,
-    imu_bind: String,
+    cfg: Mid360Config,
+    #[reflect(ignore)]
+    source: TaskSource,
+    /// The inner task of [`Mid360ImuBatchSource`]: it publishes statistics and
+    /// begins on fresh data from any source.
+    batch: bool,
     // --- runtime stream state (not part of the reflected config) ---
     /// Sequence accounting, device-clock mapping and statistics.
     #[reflect(ignore)]
@@ -46,13 +48,26 @@ pub struct Mid360Imu {
 impl Freezable for Mid360Imu {}
 
 impl Mid360Imu {
-    /// Assemble the task around an already-constructed [`PacketSource`]. Shared by
-    /// [`new`](CuSrcTask::new) and [`with_source`](Self::with_source).
-    ///
-    /// `with_stats`: keep a statistics window even when no limit is configured
-    /// (the batch task publishes it).
-    fn from_config(cfg: Mid360Config, source: Box<dyn PacketSource>, with_stats: bool) -> Self {
-        let watch = (with_stats || cfg.stats_limits.any()).then(|| {
+    /// Build around `source` or (if `None`) the source the config names.
+    fn assemble(
+        cfg: Mid360Config,
+        source: Option<Box<dyn PacketSource>>,
+        batch: bool,
+    ) -> CuResult<Self> {
+        let source = TaskSource::new(&cfg, Stream::Imu, source)?;
+        Ok(Self {
+            tracker: Self::new_tracker(&cfg, source.is_live(), batch),
+            cfg,
+            source,
+            batch,
+            dtype_rl: RateLimiter::warn_default(),
+        })
+    }
+
+    /// The stream state a start begins with. Statistics are kept when something
+    /// reads them: the batch task's second output, or a configured limit.
+    fn new_tracker(cfg: &Mid360Config, live: bool, batch: bool) -> StreamTracker {
+        let watch = (batch || cfg.stats_limits.any()).then(|| {
             StreamWatch::new(StreamStatsAccumulator::new(
                 cfg.stats_window_ns,
                 cfg.stamp_gap_tolerance_ns,
@@ -60,28 +75,19 @@ impl Mid360Imu {
                 cfg.stats_limits,
             ))
         });
-        let tracker = StreamTracker::new(
-            "imu",
-            cfg.device_clock(),
-            RxTimebase {
-                live: source.is_live(),
-                hardware_is_copper: cfg.rx_hardware_is_copper_time,
-                max_age_ns: cfg.rx_max_age_ns(Stream::Imu),
-            },
-            watch,
-        );
-        Self {
-            source: Some(source),
-            tracker,
-            imu_bind: cfg.imu_bind,
-            dtype_rl: RateLimiter::warn_default(),
-        }
+        let rx = RxTimebase {
+            live,
+            hardware_is_copper: cfg.rx_hardware_is_copper_time,
+            max_age_ns: cfg.rx_max_age_ns(Stream::Imu),
+        };
+        StreamTracker::new("imu", cfg.device_clock(), rx, watch, batch)
     }
 
     /// Construct with an injected [`PacketSource`] instead of a real socket — the
     /// public seam for out-of-crate integration tests (pair with
     /// [`crate::ingest::ScriptedSource`]). Like `new`, this is a passive listener
     /// and does no device bring-up; it just `recv`s from the injected source.
+    /// `stop()` keeps it, as it cannot be reopened.
     pub fn with_source(
         config: Option<&ComponentConfig>,
         source: Box<dyn PacketSource>,
@@ -103,13 +109,16 @@ impl CuSrcTask for Mid360Imu {
     }
 
     fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // A capture thread has been filling its ring since the task was built:
+        if self.source.start(&self.cfg)? {
+            self.tracker = Self::new_tracker(&self.cfg, self.source.is_live(), self.batch);
+        }
+        // A capture thread has been filling its ring since the source opened:
         // drop that backlog and re-baseline the counters (see
         // `StreamTracker::restart`). A socket read directly is left as it is.
-        if let Some(src) = self.source.as_mut() {
+        if let Some(src) = self.source.get() {
             self.tracker.restart(src.as_mut());
         }
-        debug!(ctx, "mid360 imu: listening on {}", &self.imu_bind);
+        debug!(ctx, "mid360 imu: listening on {}", &self.cfg.imu_bind);
         Ok(())
     }
 
@@ -118,49 +127,18 @@ impl CuSrcTask for Mid360Imu {
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // Passive listener — no device command to send; just release the bound
-        // port promptly on shutdown rather than waiting for Drop.
-        self.source = None;
+        // Passive listener: no device command to send. This releases the port and
+        // finishes a recording; `start()` opens it again.
+        self.source.stop();
         debug!(ctx, "mid360 imu: stopped");
         Ok(())
     }
 }
 
 impl Mid360Imu {
-    /// Build around `source` or (if `None`) the source the config names.
-    fn assemble(
-        cfg: Mid360Config,
-        source: Option<Box<dyn PacketSource>>,
-        with_stats: bool,
-    ) -> CuResult<Self> {
-        if let Some(source) = source {
-            return Ok(Self::from_config(cfg, source, with_stats));
-        }
-        let mut source = open_source(&cfg, &cfg.imu_bind, cfg.rx_timestamping, Stream::Imu)
-            .map_err(|e| CuError::new_with_cause("mid360: open imu source", e))?;
-        // The IMU task is a passive listener; if the lidar IP is configured, pin
-        // the 5-tuple for kernel-side source filtering (discovery is the lidar
-        // task's job, so an unconfigured IMU task stays unconnected).
-        if let Some(ip) = cfg
-            .lidar_ip
-            .as_deref()
-            .and_then(|s| s.parse::<Ipv4Addr>().ok())
-        {
-            let peer = SocketAddr::from((ip, control::LIDAR_IMU_PORT));
-            if let Err(e) = source.connect(peer) {
-                warning!(
-                    "mid360 imu: connect() to {} failed (continuing unconnected): {}",
-                    peer,
-                    e.to_string()
-                );
-            }
-        }
-        Ok(Self::from_config(cfg, source, with_stats))
-    }
-
     fn step(&mut self, ctx: &CuContext, new_msg: &mut CuMsg<ImuPayload>) -> CuResult<()> {
         let mut buf = [0u8; 256];
-        let (recv, counts) = match self.source.as_mut() {
+        let (recv, counts) = match self.source.get() {
             Some(src) => {
                 // After a start or re-provision, nothing queued before this
                 // cycle (from a capture ring; a socket is left as it is).
@@ -316,7 +294,7 @@ mod tests {
                 .unwrap();
         let (ctx, _mock) = CuContext::new_mock_clock();
         task.start(&ctx).expect("start");
-        let from = std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, 56400);
+        let from = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 56400);
         for i in 0..10u16 {
             p.push(
                 &imu_packet(i, u64::from(i) * 5_000_000, 1.0),
@@ -344,13 +322,5 @@ mod tests {
             6,
             "only what was lost before the first cycle, taken as the baseline"
         );
-    }
-
-    #[test]
-    fn stop_releases_socket() {
-        let mut task = task_with(vec![]);
-        let (ctx, _mock) = CuContext::new_mock_clock();
-        task.stop(&ctx).expect("stop ok");
-        assert!(task.source.is_none(), "stop() releases the bound socket");
     }
 }

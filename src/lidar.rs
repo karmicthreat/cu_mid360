@@ -1,6 +1,6 @@
 //! Mid-360 point-cloud source task.
 
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::Ipv4Addr;
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
@@ -14,11 +14,12 @@ use cu29::prelude::*;
 use crate::capture::Stream;
 use crate::config::{Mid360Config, parse_bind};
 use crate::control;
-use crate::ingest::{PacketSource, open_source};
+use crate::ingest::PacketSource;
 use crate::protocol::{
     CartesianHighPoint, HEADER_LEN, Reject, cartesian_high_points, classify_data, point_drop_reason,
 };
 use crate::ratelimit::RateLimiter;
+use crate::source::{TaskSource, parse_ip};
 use crate::stats::StreamStatsAccumulator;
 use crate::timebase::RxTimebase;
 use crate::tracker::{StreamTracker, StreamWatch};
@@ -112,18 +113,12 @@ impl Decode<()> for Mid360PointCloud {
 #[derive(Reflect)]
 pub struct Mid360Lidar {
     #[reflect(ignore)]
-    source: Option<Box<dyn PacketSource>>,
-    point_bind: String,
-    imu_bind: String,
-    state_bind: String,
-    // control-plane options (used in start())
-    auto_configure: bool,
-    start_streaming: bool,
-    enable_imu: bool,
-    lidar_ip: Option<String>,
-    host_ip: Option<String>,
-    host_prefix_len: u8,
-    cmd_port: u16,
+    cfg: Mid360Config,
+    #[reflect(ignore)]
+    source: TaskSource,
+    /// The inner task of [`Mid360PointBatchSource`]: it publishes statistics
+    /// and begins on fresh data from any source.
+    batch: bool,
     /// Whether this task may send control frames at all: `auto_configure` or
     /// `start_streaming` is set **and** the source is live. Every control path
     /// (start, stall self-heal, stop) checks it, so a replay or scripted source
@@ -150,14 +145,14 @@ pub struct Mid360Lidar {
 impl Freezable for Mid360Lidar {}
 
 impl Mid360Lidar {
-    /// Assemble the task around an already-constructed [`PacketSource`]. Shared by
-    /// [`new`](CuSrcTask::new) (real `AfInetSource`) and [`with_source`](Self::with_source)
-    /// (injected source). Parses `known_lidar_ip` from config so a self-heal can
-    /// re-provision without re-discovery.
-    ///
-    /// `with_stats`: keep a statistics window even when no limit is configured
-    /// (the batch task publishes it).
-    fn from_config(cfg: Mid360Config, source: Box<dyn PacketSource>, with_stats: bool) -> Self {
+    /// Build around `source` or (if `None`) the source the config names.
+    fn assemble(
+        cfg: Mid360Config,
+        source: Option<Box<dyn PacketSource>>,
+        batch: bool,
+    ) -> CuResult<Self> {
+        let source = TaskSource::new(&cfg, Stream::Points, source)?;
+        let known_lidar_ip = parse_ip(cfg.lidar_ip.as_deref());
         let wants_control = cfg.auto_configure || cfg.start_streaming;
         let owns_device = wants_control && source.is_live();
         if wants_control && !owns_device {
@@ -165,11 +160,23 @@ impl Mid360Lidar {
                 "mid360 lidar: source is not live (replay/scripted); ignoring auto_configure/start_streaming"
             );
         }
-        let known_lidar_ip = cfg
-            .lidar_ip
-            .as_deref()
-            .and_then(|s| s.parse::<Ipv4Addr>().ok());
-        let watch = (with_stats || cfg.stats_limits.any()).then(|| {
+        Ok(Self {
+            tracker: Self::new_tracker(&cfg, source.is_live(), batch),
+            cfg,
+            source,
+            batch,
+            owns_device,
+            dtype_rl: RateLimiter::warn_default(),
+            known_lidar_ip,
+            last_point_at: None,
+            stall_rl: RateLimiter::new(CuDuration::from_nanos(STALL_RETRY_NANOS)),
+        })
+    }
+
+    /// The stream state a start begins with. Statistics are kept when something
+    /// reads them: the batch task's second output, or a configured limit.
+    fn new_tracker(cfg: &Mid360Config, live: bool, batch: bool) -> StreamTracker {
+        let watch = (batch || cfg.stats_limits.any()).then(|| {
             StreamWatch::new(StreamStatsAccumulator::new(
                 cfg.stats_window_ns,
                 cfg.stamp_gap_tolerance_ns,
@@ -177,42 +184,20 @@ impl Mid360Lidar {
                 cfg.stats_limits,
             ))
         });
-        let tracker = StreamTracker::new(
-            "lidar",
-            cfg.device_clock(),
-            RxTimebase {
-                live: source.is_live(),
-                hardware_is_copper: cfg.rx_hardware_is_copper_time,
-                max_age_ns: cfg.rx_max_age_ns(Stream::Points),
-            },
-            watch,
-        );
-        Self {
-            source: Some(source),
-            point_bind: cfg.point_bind,
-            imu_bind: cfg.imu_bind,
-            state_bind: cfg.state_bind,
-            auto_configure: cfg.auto_configure,
-            start_streaming: cfg.start_streaming,
-            enable_imu: cfg.enable_imu,
-            lidar_ip: cfg.lidar_ip,
-            host_ip: cfg.host_ip,
-            host_prefix_len: cfg.host_prefix_len,
-            cmd_port: cfg.cmd_port,
-            owns_device,
-            tracker,
-            dtype_rl: RateLimiter::warn_default(),
-            known_lidar_ip,
-            last_point_at: None,
-            stall_rl: RateLimiter::new(CuDuration::from_nanos(STALL_RETRY_NANOS)),
-        }
+        let rx = RxTimebase {
+            live,
+            hardware_is_copper: cfg.rx_hardware_is_copper_time,
+            max_age_ns: cfg.rx_max_age_ns(Stream::Points),
+        };
+        StreamTracker::new("lidar", cfg.device_clock(), rx, watch, batch)
     }
 
     /// Construct with an injected [`PacketSource`] instead of binding a real UDP
     /// socket — the public seam for **out-of-crate integration tests** that drive
     /// the task graph headlessly (pair with [`crate::ingest::ScriptedSource`]).
-    /// Does no device bring-up; `start()`/`process()` behave as usual against the
-    /// injected source.
+    /// Does no device bring-up unless the source is live; `start()`/`process()`
+    /// behave as usual against the injected source. `stop()` keeps it, as it
+    /// cannot be reopened, so a later `start()` carries on with it.
     pub fn with_source(
         config: Option<&ComponentConfig>,
         source: Box<dyn PacketSource>,
@@ -220,37 +205,33 @@ impl Mid360Lidar {
         Self::assemble(Mid360Config::from_component(config)?, Some(source), false)
     }
 
-    fn parsed_lidar_ip(&self) -> Option<Ipv4Addr> {
-        self.lidar_ip.as_deref().and_then(|s| s.parse().ok())
-    }
-
     /// Discover (if needed) + set this host as the point-cloud / IMU / state
     /// destination + optionally start streaming. Stores the resolved lidar IP so
     /// a later self-heal can re-provision without re-discovering. `timeout` is the
     /// per-command budget (long for `start()`, short for the self-heal path).
-    fn provision(&mut self, timeout: Duration) -> std::io::Result<()> {
+    fn provision(&mut self, timeout: Duration) -> std::io::Result<Ipv4Addr> {
         let host_ip: Ipv4Addr = self
+            .cfg
             .host_ip
             .as_deref()
             .ok_or_else(|| std::io::Error::other("auto_configure requires host_ip"))?
             .parse()
             .map_err(|_| std::io::Error::other("invalid host_ip"))?;
-        let point_port = parse_bind(&self.point_bind)?.port();
-        let imu_port = parse_bind(&self.imu_bind)?.port();
-        let state_port = parse_bind(&self.state_bind)?.port();
+        let point_port = parse_bind(&self.cfg.point_bind)?.port();
+        let imu_port = parse_bind(&self.cfg.imu_bind)?.port();
+        let state_port = parse_bind(&self.cfg.state_bind)?.port();
         // Prefer an already-known IP (from config or a prior provision) so a
         // self-heal re-provision skips broadcast discovery entirely.
-        let lidar_hint = self.known_lidar_ip.or_else(|| self.parsed_lidar_ip());
         let ip = control::configure(
             host_ip,
             point_port,
             imu_port,
             state_port,
-            lidar_hint,
-            self.host_prefix_len,
-            self.cmd_port,
-            self.start_streaming,
-            self.enable_imu,
+            self.known_lidar_ip,
+            self.cfg.host_prefix_len,
+            self.cfg.cmd_port,
+            self.cfg.start_streaming,
+            self.cfg.enable_imu,
             timeout,
         )?;
         self.known_lidar_ip = Some(ip);
@@ -258,30 +239,72 @@ impl Mid360Lidar {
             "mid360: configured lidar {} -> host {} (point {}, imu {}, state {})",
             ip, host_ip, point_port, imu_port, state_port
         );
-        Ok(())
+        Ok(ip)
     }
 
-    /// Pin the point source to the lidar's 5-tuple (`ip:56300`) for kernel-side
-    /// source filtering. Best-effort: a failure leaves the socket unconnected
-    /// (still functional, just unfiltered) rather than failing the task.
-    fn connect_source(&mut self, ip: Ipv4Addr) {
-        if let Some(src) = self.source.as_mut() {
-            let peer = SocketAddr::from((ip, control::LIDAR_POINT_PORT));
-            match src.connect(peer) {
-                Ok(()) => debug!("mid360 lidar: source pinned to {}", peer),
-                Err(e) => warning!(
-                    "mid360 lidar: connect() to {} failed (continuing unconnected): {}",
-                    peer,
+    /// Whether this task is the provisioning owner: it re-provisions a stalled
+    /// stream.
+    fn provisions(&self) -> bool {
+        self.owns_device && self.cfg.auto_configure
+    }
+
+    /// The lidar to put in idle on `stop()`: only one this task started, as
+    /// only then does the next `start()` wake it again.
+    fn stop_target(&self) -> Option<Ipv4Addr> {
+        self.known_lidar_ip
+            .filter(|_| self.provisions() && self.cfg.start_streaming)
+    }
+
+    /// Bring the lidar up as configured. Best-effort: a failure is logged, as
+    /// the lidar may already be streaming to this host.
+    fn bring_up(&mut self, ctx: &CuContext, timeout: Duration) {
+        if !self.owns_device {
+            // Passive listener, or a replay/scripted source: no control frames.
+        } else if self.cfg.auto_configure {
+            match self.provision(timeout) {
+                Ok(ip) => self.source.pin(ip),
+                Err(e) => error!(
+                    ctx,
+                    "mid360: auto-configure failed (continuing): {}",
                     e.to_string()
                 ),
+            }
+        } else if self.cfg.start_streaming {
+            let Some(ip) = self.known_lidar_ip else {
+                warning!(
+                    ctx,
+                    "mid360: start_streaming set but no/invalid lidar_ip; skipping"
+                );
+                return;
+            };
+            self.source.pin(ip);
+            if let Err(e) =
+                control::start_streaming(ip, self.cfg.cmd_port, self.cfg.enable_imu, timeout)
+            {
+                warning!(
+                    ctx,
+                    "mid360: start-streaming failed (continuing): {}",
+                    e.to_string()
+                );
             }
         }
     }
 
-    /// Whether this task is the provisioning owner: it re-provisions a stalled
-    /// stream and stops the device on shutdown.
-    fn provisions(&self) -> bool {
-        self.owns_device && self.auto_configure
+    /// [`CuSrcTask::start`], waiting up to `timeout` for each command.
+    fn start_within(&mut self, ctx: &CuContext, timeout: Duration) -> CuResult<()> {
+        if self.source.start(&self.cfg)? {
+            self.tracker = Self::new_tracker(&self.cfg, self.source.is_live(), self.batch);
+        }
+        self.bring_up(ctx, timeout);
+        // The stall clock starts on the first cycle, not here: the bring-up
+        // above, and other tasks' `start()`, can take longer than the stall
+        // timeout.
+        self.last_point_at = None;
+        // A capture thread has been filling its ring since the source opened
+        // (and through any bring-up above): start the first cycle clean.
+        self.restart_stream();
+        debug!(ctx, "mid360 lidar: listening on {}", &self.cfg.point_bind);
+        Ok(())
     }
 
     /// Stall watchdog: if this task owns bring-up and no
@@ -309,12 +332,8 @@ impl Mid360Lidar {
         );
         // Not yet checked against a real stalled lidar.
         match self.provision(SELF_HEAL_TIMEOUT) {
-            Ok(()) => {
-                // Re-pin the (possibly newly discovered) lidar 5-tuple.
-                if let Some(ip) = self.known_lidar_ip {
-                    self.connect_source(ip);
-                }
-            }
+            // Re-pin the (possibly newly discovered) lidar.
+            Ok(ip) => self.source.pin(ip),
             Err(e) => warning!(
                 ctx,
                 "mid360 lidar: stall re-provision failed: {}",
@@ -332,7 +351,7 @@ impl Mid360Lidar {
     /// ring's backlog) and re-baseline its counters (see
     /// [`StreamTracker::restart`]). A socket read directly is left as it is.
     fn restart_stream(&mut self) {
-        if let Some(src) = self.source.as_mut() {
+        if let Some(src) = self.source.get() {
             self.tracker.restart(src.as_mut());
         }
     }
@@ -355,16 +374,6 @@ fn should_self_heal(
         && rl.allow(now)
 }
 
-/// The lidar IP to send the graceful stop-streaming command to on shutdown, if
-/// any: only a provisioning owner that resolved a lidar IP sends one — a passive
-/// listener (or an owner that never resolved an IP) sends nothing. Pure, so the
-/// send-gate is unit-testable without the blocking control I/O (mirrors
-/// [`should_self_heal`]). Note: `known_lidar_ip` may come straight from config
-/// (no successful handshake), so a best-effort, idempotent WAKEUP is intentional.
-fn stop_target(auto_configure: bool, known_lidar_ip: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
-    if auto_configure { known_lidar_ip } else { None }
-}
-
 impl CuSrcTask for Mid360Lidar {
     type Resources<'r> = ();
     type Output<'m> = output_msg!(Mid360PointCloud);
@@ -374,51 +383,7 @@ impl CuSrcTask for Mid360Lidar {
     }
 
     fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // Seed the stall clock so a stream that never starts eventually triggers
-        // the self-heal watchdog rather than waiting forever.
-        self.last_point_at = Some(ctx.now());
-        // Optional device bring-up. Best-effort: a failure here doesn't stop the
-        // driver (the lidar may already be configured to stream to this host).
-        if !self.owns_device {
-            // Passive listener, or a replay/scripted source: no control frames.
-        } else if self.auto_configure {
-            match self.provision(CONTROL_TIMEOUT) {
-                // Pin the source to the (possibly just-discovered) lidar 5-tuple.
-                Ok(()) => {
-                    if let Some(ip) = self.known_lidar_ip {
-                        self.connect_source(ip);
-                    }
-                }
-                Err(e) => error!(
-                    ctx,
-                    "mid360: auto-configure failed (continuing): {}",
-                    e.to_string()
-                ),
-            }
-        } else if self.start_streaming {
-            if let Some(ip) = self.parsed_lidar_ip() {
-                self.connect_source(ip);
-                if let Err(e) =
-                    control::start_streaming(ip, self.cmd_port, self.enable_imu, CONTROL_TIMEOUT)
-                {
-                    warning!(
-                        ctx,
-                        "mid360: start-streaming failed (continuing): {}",
-                        e.to_string()
-                    );
-                }
-            } else {
-                warning!(
-                    ctx,
-                    "mid360: start_streaming set but no/invalid lidar_ip; skipping"
-                );
-            }
-        }
-        // A capture thread has been filling its ring since the task was built
-        // (and through any bring-up above): start the first cycle clean.
-        self.restart_stream();
-        debug!(ctx, "mid360 lidar: listening on {}", &self.point_bind);
-        Ok(())
+        self.start_within(ctx, CONTROL_TIMEOUT)
     }
 
     fn process(&mut self, ctx: &CuContext, new_msg: &mut Self::Output<'_>) -> CuResult<()> {
@@ -426,12 +391,12 @@ impl CuSrcTask for Mid360Lidar {
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // If this task owns bring-up and resolved a lidar, best-effort tell it to
+        // If this task started the lidar, best-effort tell it to
         // stop sampling so it doesn't keep blasting UDP at a host port we're about
         // to release. Blocking is acceptable here (the hot loop is done); bounded by
         // SHUTDOWN_TIMEOUT (short — a missed WAKEUP ACK is harmless).
-        if let Some(ip) = stop_target(self.provisions(), self.known_lidar_ip)
-            && let Err(e) = control::stop_streaming(ip, self.cmd_port, SHUTDOWN_TIMEOUT)
+        if let Some(ip) = self.stop_target()
+            && let Err(e) = control::stop_streaming(ip, self.cfg.cmd_port, SHUTDOWN_TIMEOUT)
         {
             warning!(
                 ctx,
@@ -439,34 +404,14 @@ impl CuSrcTask for Mid360Lidar {
                 e.to_string()
             );
         }
-        // Drop the socket so the bound port is released promptly, not only on Drop.
-        self.source = None;
+        // Releases the port and finishes a recording; `start()` opens it again.
+        self.source.stop();
         debug!(ctx, "mid360 lidar: stopped");
         Ok(())
     }
 }
 
 impl Mid360Lidar {
-    /// Build around `source` or (if `None`) the source the config names.
-    fn assemble(
-        cfg: Mid360Config,
-        source: Option<Box<dyn PacketSource>>,
-        with_stats: bool,
-    ) -> CuResult<Self> {
-        let Some(source) = source else {
-            let source = open_source(&cfg, &cfg.point_bind, cfg.rx_timestamping, Stream::Points)
-                .map_err(|e| CuError::new_with_cause("mid360: open point source", e))?;
-            let mut task = Self::from_config(cfg, source, with_stats);
-            // If the lidar IP is already known (configured), pin the 5-tuple now;
-            // discovery-mode tasks pin after start()/self-heal resolves the IP.
-            if let Some(ip) = task.known_lidar_ip {
-                task.connect_source(ip);
-            }
-            return Ok(task);
-        };
-        Ok(Self::from_config(cfg, source, with_stats))
-    }
-
     fn step(&mut self, ctx: &CuContext, new_msg: &mut CuMsg<Mid360PointCloud>) -> CuResult<()> {
         let pc = new_msg.payload_mut().insert(Mid360PointCloud::default());
 
@@ -475,19 +420,23 @@ impl Mid360Lidar {
         // returned `Datagram` borrows `buf`, not `self`, so the source borrow is
         // released as soon as recv returns.
         let mut buf = [0u8; 1500];
-        let (recv, counts) = match self.source.as_mut() {
-            Some(src) => {
+        let (first, recv, counts) = match self.source.get() {
+            Some(src) => (
                 // After a start or re-provision, nothing queued before this
                 // cycle (from a capture ring; a socket is left as it is).
-                self.tracker.begin_cycle(src.as_mut());
-                (src.recv(&mut buf), src.capture_counts())
-            }
+                self.tracker.begin_cycle(src.as_mut()),
+                src.recv(&mut buf),
+                src.capture_counts(),
+            ),
             None => {
                 new_msg.clear_payload();
                 return Ok(());
             }
         };
         let now = ctx.now();
+        if first {
+            self.last_point_at = Some(now);
+        }
         self.tracker.poll(ctx, now, counts);
         let dg = match recv {
             Ok(Some(dg)) => dg,
@@ -866,9 +815,9 @@ mod tests {
         // An IMU header only: wrong data_type on the point socket
         let imu_hdr = datagram(imu_header(0, 0), &[]);
         let mut task = task_with(vec![imu_hdr.clone(), imu_hdr]);
-        task.auto_configure = true; // provisioning owner
+        task.cfg.auto_configure = true; // provisioning owner
         task.owns_device = true; // as if the scripted source were a live socket
-        task.host_ip = None; // provision() errors immediately (no network)
+        task.cfg.host_ip = None; // provision() errors immediately (no network)
         task.last_point_at = Some(t(0));
 
         // Within the stall window: no heal, clock unchanged.
@@ -898,13 +847,14 @@ mod tests {
         };
         let src = Box::new(ScriptedSource::new(vec![]));
         assert!(
-            Mid360Lidar::from_config(limited, src, false)
+            Mid360Lidar::assemble(limited, Some(src), false)
+                .unwrap()
                 .tracker
                 .has_watch()
         );
         let src = Box::new(ScriptedSource::new(vec![]));
         let cfg = Mid360Config::from_component(None).unwrap();
-        let with_stats = Mid360Lidar::from_config(cfg, src, true);
+        let with_stats = Mid360Lidar::assemble(cfg, Some(src), true).unwrap();
         assert!(with_stats.tracker.has_watch());
     }
 
@@ -962,7 +912,8 @@ mod tests {
             lidar_ip: Some("192.0.2.3".to_string()),
             ..Mid360Config::from_component(None).unwrap()
         };
-        let mut task = Mid360Lidar::from_config(cfg, Box::new(ScriptedSource::new(vec![])), false);
+        let mut task =
+            Mid360Lidar::assemble(cfg, Some(Box::new(ScriptedSource::new(vec![]))), false).unwrap();
         assert!(!task.owns_device);
         assert!(!task.provisions());
         let (ctx, _mock) = CuContext::new_mock_clock();
@@ -970,34 +921,124 @@ mod tests {
         task.stop(&ctx).expect("stop sends nothing");
     }
 
-    #[test]
-    fn stop_target_only_for_provisioning_owner_with_known_ip() {
-        let ip = Ipv4Addr::new(192, 168, 1, 3);
-        assert_eq!(
-            stop_target(false, Some(ip)),
-            None,
-            "passive listener: no send"
-        );
-        assert_eq!(
-            stop_target(true, None),
-            None,
-            "owner without a resolved IP: no send"
-        );
-        assert_eq!(
-            stop_target(true, Some(ip)),
-            Some(ip),
-            "provisioning owner with a resolved IP sends the WAKEUP"
-        );
+    /// A task on a loopback socket that brings up the lidar at `cmd_port`.
+    fn owner(start_streaming: bool, cmd_port: u16) -> Mid360Lidar {
+        let cfg = Mid360Config {
+            point_bind: "127.0.0.1:0".to_string(),
+            auto_configure: true,
+            start_streaming,
+            host_ip: Some("127.0.0.1".to_string()),
+            lidar_ip: Some("127.0.0.1".to_string()),
+            cmd_port,
+            ..Mid360Config::from_component(None).unwrap()
+        };
+        Mid360Lidar::assemble(cfg, None, false).unwrap()
+    }
+
+    /// A lidar on loopback that accepts every command, and the work modes it
+    /// was given.
+    fn fake_lidar() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind lidar");
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let modes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = modes.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1500];
+            while let Ok((n, from)) = sock.recv_from(&mut buf) {
+                let f = control::parse_frame(&buf[..n]).expect("a valid command");
+                // {key, len, value} entries after key_num and reserved.
+                let mut p = &f.payload[4..];
+                while p.len() >= 4 {
+                    let len = usize::from(u16::from_le_bytes([p[2], p[3]]));
+                    if p[..2] == [0x1A, 0x00] {
+                        seen.lock().unwrap().push(p[4]);
+                    }
+                    p = &p[4 + len..];
+                }
+                let ack = control::build_frame(f.seq, f.cmd_id, 1, &[0, 0, 0]);
+                sock.send_to(&ack, from).expect("ack");
+            }
+        });
+        (port, modes)
     }
 
     #[test]
-    fn stop_releases_socket_without_sending_for_passive_task() {
-        // A passive task (auto_configure = false) must release its socket on stop()
-        // and attempt no (blocking) device command — if it tried, this test would
-        // hang on a network timeout rather than returning instantly.
-        let mut task = task_with(vec![]);
+    fn stop_idles_only_a_lidar_this_task_started() {
         let (ctx, _mock) = CuContext::new_mock_clock();
-        task.stop(&ctx).expect("stop ok");
-        assert!(task.source.is_none(), "stop() releases the bound socket");
+        for (start_streaming, want) in [(true, vec![1, 2, 1]), (false, vec![])] {
+            let (port, modes) = fake_lidar();
+            let mut task = owner(start_streaming, port);
+            task.start(&ctx).unwrap();
+            task.stop(&ctx).unwrap();
+            task.start(&ctx).unwrap();
+            assert_eq!(*modes.lock().unwrap(), want, "work modes sent");
+        }
+    }
+
+    #[test]
+    fn a_failed_bring_up_does_not_stall_the_first_cycle() {
+        // Bound but silent: every command times out.
+        let lidar = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut task = owner(true, lidar.local_addr().unwrap().port());
+        let (ctx, mock) = CuContext::new_mock_clock();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                std::thread::sleep(Duration::from_millis(50));
+                mock.set_value(5_000_000_000); // the bring-up took 5 s
+            });
+            task.start_within(&ctx, Duration::from_millis(100)).unwrap();
+        });
+        assert_eq!(ctx.now(), t(5_000_000_000));
+        // Another task's start() takes 5 s more.
+        mock.set_value(10_000_000_000);
+        let _ = drive_with(&mut task, &ctx);
+        assert!(
+            task.stall_rl.allow(ctx.now()),
+            "the first cycle did not re-provision"
+        );
+        assert_eq!(task.last_point_at, Some(t(10_000_000_000)));
+    }
+
+    #[test]
+    fn stop_releases_the_port_and_start_opens_it_again() {
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        for capture_thread in [false, true] {
+            let cfg = Mid360Config {
+                point_bind: addr.to_string(),
+                capture_thread,
+                ..Mid360Config::from_component(None).unwrap()
+            };
+            let mut task = Mid360Lidar::assemble(cfg, None, false).unwrap();
+            let (ctx, _mock) = CuContext::new_mock_clock();
+            task.start(&ctx).unwrap();
+            task.tracker.set_last_udp_cnt(9);
+            task.stop(&ctx).unwrap();
+            drop(std::net::UdpSocket::bind(addr).expect("the port is free"));
+            task.start(&ctx).unwrap();
+            assert!(drive_with(&mut task, &ctx).payload().is_none());
+            let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            tx.send_to(&point_packet(500, 0, 96), addr).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while drive_with(&mut task, &ctx).payload().is_none() {
+                assert!(std::time::Instant::now() < deadline, "data after a restart");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(task.tracker.lost_total(), 0, "the pause is not loss");
+        }
+    }
+
+    #[test]
+    fn stop_keeps_an_injected_source() {
+        let mut task = task_with(vec![point_packet(0, 0, 96), point_packet(9, 0, 96)]);
+        let (ctx, _mock) = CuContext::new_mock_clock();
+        task.start(&ctx).unwrap();
+        assert!(drive_with(&mut task, &ctx).payload().is_some());
+        task.stop(&ctx).unwrap();
+        task.start(&ctx).unwrap();
+        assert!(drive_with(&mut task, &ctx).payload().is_some());
+        assert_eq!(task.tracker.lost_total(), 0, "a new sequence after a stop");
     }
 }

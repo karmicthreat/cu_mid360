@@ -141,7 +141,7 @@ A window that breaks a limit logs a warning.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `record_pcap` | *(none)* | write every datagram to this pcap file, one file per task. If the disk is too slow, the oldest records are dropped and counted |
+| `record_pcap` | *(none)* | write every datagram to this pcap file, one name per task. An existing file is kept: the recording goes to `name-1.pcap`, `name-2.pcap`, … If the disk is too slow, the oldest records are dropped and counted |
 | `replay_pcap` | *(none)* | read from this pcap file, not the network. A replay never sends commands to a lidar |
 | `replay_pace` | `false` | replay at the recorded speed, not one datagram per cycle |
 

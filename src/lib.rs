@@ -55,6 +55,7 @@ pub mod ingest;
 pub mod pcap;
 pub mod protocol;
 mod ring;
+mod source;
 pub mod stats;
 pub mod timebase;
 

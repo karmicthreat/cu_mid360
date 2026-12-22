@@ -92,9 +92,10 @@ pub struct Mid360Config {
     /// `max_transit_spread_ns`, `max_lost_per_window`, `min_packets_per_window`),
     /// all off by default.
     pub stats_limits: StatsLimits,
-    /// `record_pcap`: write every received datagram to this pcap file. One file
-    /// per task: a task recording to a path another task is recording fails to
-    /// build until that recording has finished.
+    /// `record_pcap`: write every received datagram to this pcap file. An
+    /// existing file is kept: the recording then goes to the first free
+    /// `name-1.pcap`, `name-2.pcap`, … next to it (logged), also after a stop
+    /// and start. Give each task its own name.
     pub record_pcap: Option<String>,
     /// `replay_pcap`: read datagrams from this pcap instead of a socket (the
     /// task binds nothing and does no device bring-up). A merged file with

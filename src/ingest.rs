@@ -23,7 +23,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,7 +31,6 @@ use std::thread::JoinHandle;
 
 use cu29::prelude::*;
 
-use crate::capture::{CaptureOptions, CaptureSource, Stream};
 use crate::pcap::{PcapReader, PcapWriter};
 use crate::ring::{RingConsumer, RingProducer, ring};
 use crate::timebase::wall_now_ns;
@@ -483,6 +482,12 @@ impl AfInetSource {
         }
     }
 
+    /// The bound socket.
+    #[must_use]
+    pub fn socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
     /// The effective `SO_RCVBUF` the kernel granted (may be below the request on
     /// Linux, and is conventionally reported doubled). For logging.
     pub fn recv_buffer_size(&self) -> io::Result<usize> {
@@ -492,28 +497,6 @@ impl AfInetSource {
     /// The locally bound address (for the recorder's synthesised headers).
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
-    }
-}
-
-/// Log the effective `SO_RCVBUF` the kernel granted for `socket`, attributing it
-/// to `who` (`"lidar"`/`"imu"`/`"health"`). A grant materially below the request
-/// ([`RECV_BUFFER_BYTES`]) means the kernel clamped it to `net.core.rmem_max`,
-/// which risks drops at the ~2,100 pkt/s point rate — so it warns rather than
-/// hiding it at `debug!`. (Linux reports the value doubled and counts headers, so
-/// the comparison is intentionally against the raw request, not 2×.)
-pub(crate) fn log_effective_rcvbuf(socket: &UdpSocket, who: &str) {
-    let eff = socket2::SockRef::from(socket)
-        .recv_buffer_size()
-        .unwrap_or(0);
-    if eff < RECV_BUFFER_BYTES {
-        warning!(
-            "mid360 {}: SO_RCVBUF clamped to {} bytes (< requested {}); raise net.core.rmem_max for headroom at ~2,100 pkt/s",
-            who,
-            eff,
-            RECV_BUFFER_BYTES
-        );
-    } else {
-        debug!("mid360 {}: SO_RCVBUF effective {} bytes", who, eff);
     }
 }
 
@@ -745,77 +728,6 @@ impl PacketSource for ScriptedSource {
     }
 }
 
-/// Build the source a task reads from, per its config:
-///
-/// * `replay_pcap` set → a [`PcapReplaySource`] filtered on `bind`'s port (paced
-///   against a fresh real-time [`RobotClock`] if `replay_pace`, and then, for a
-///   task with `capture_thread`, buffered in a capture ring so it drains like a
-///   live capture); no socket.
-/// * otherwise, `capture_thread` set → a [`CaptureSource`]: a capture thread
-///   reading the socket into a ring (`ring_slots`, `capture_priority`,
-///   `capture_cpu`), which also does the recording;
-/// * otherwise → an [`AfInetSource`] bound to `bind` with `rx` timestamping.
-///
-/// A replay or plain socket is wrapped in a [`RecordingSource`] when
-/// `record_pcap` is set.
-pub(crate) fn open_source(
-    cfg: &crate::config::Mid360Config,
-    bind: &str,
-    rx: RxTimestamping,
-    stream: Stream,
-) -> io::Result<Box<dyn PacketSource>> {
-    let who = stream.name();
-    let bind_addr = crate::config::parse_bind(bind)?;
-    let slots = cfg.ring_slots.unwrap_or(stream.default_ring_slots());
-    let (source, local): (Box<dyn PacketSource>, SocketAddr) = match cfg.replay_pcap.as_deref() {
-        Some(path) => {
-            let mut replay = PcapReplaySource::open(path, Some(bind_addr.port()))?;
-            if cfg.replay_pace {
-                // Only elapsed time is used, so a fresh real-time clock paces at
-                // the captured rate. (A simulation that wants sim-time pacing
-                // builds the source itself with `paced(its_clock)` and passes it
-                // to `with_source`.)
-                replay = replay.paced(RobotClock::new());
-                if cfg.capture_thread {
-                    replay = replay.buffered(slots);
-                }
-            }
-            debug!("mid360 {}: replaying {}", who, path);
-            (Box::new(replay), bind_addr)
-        }
-        None if cfg.capture_thread => {
-            let cap = CaptureSource::spawn(&CaptureOptions {
-                stream,
-                bind: bind.to_string(),
-                rx_timestamping: rx,
-                ring_slots: slots,
-                record_pcap: cfg.record_pcap.clone(),
-                priority: cfg.capture_priority,
-                cpu: cfg.capture_cpu,
-                measure_latency: false,
-            })?;
-            log_effective_rcvbuf(cap.socket(), who);
-            if let Some(path) = cfg.record_pcap.as_deref() {
-                debug!("mid360 {}: capture thread recording to {}", who, path);
-            }
-            return Ok(Box::new(cap));
-        }
-        None => {
-            let sock = AfInetSource::bind_with(bind, rx)?;
-            log_effective_rcvbuf(&sock.socket, who);
-            let local = sock.local_addr().unwrap_or(bind_addr);
-            (Box::new(sock), local)
-        }
-    };
-    match cfg.record_pcap.as_deref() {
-        Some(path) => {
-            debug!("mid360 {}: recording to {}", who, path);
-            Ok(Box::new(RecordingSource::create(source, path, local)?))
-        }
-        None => Ok(source),
-    }
-}
-
 pub(crate) fn v4_or_unspecified(a: SocketAddr) -> SocketAddrV4 {
     match a {
         SocketAddr::V4(v4) => v4,
@@ -850,9 +762,7 @@ const RECORD_IDLE: std::time::Duration = std::time::Duration::from_millis(5);
 /// clock when the datagram was queued. The datagram's own stamp goes into the
 /// record's stamp trailer ([`PcapWriter::write_udp_stamped`]).
 ///
-/// One recorder per file: a second [`create`](Self::create) on a path that is
-/// being recorded fails (two writers would interleave and corrupt it), until
-/// the first recorder finishes.
+/// A recording never replaces a file: see [`create`](Self::create).
 pub(crate) struct PcapRecorder {
     ring: RingProducer,
     /// Datagrams `push` could not queue (larger than a slot).
@@ -861,62 +771,46 @@ pub(crate) struct PcapRecorder {
     overwritten: Arc<AtomicU64>,
     done: Arc<AtomicBool>,
     writer: Option<JoinHandle<()>>,
-    /// The file this recorder holds, released once the writer has finished
-    /// (fields drop after [`Drop::drop`] joined it).
-    _claim: Option<PathClaim>,
+    /// The file being written (`None` for another kind of writer).
+    path: Option<PathBuf>,
 }
 
-/// The files being recorded in this process.
-static RECORDING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
-
-/// A file held by a [`PcapRecorder`]; dropping it frees the path.
-struct PathClaim(std::path::PathBuf);
-
-impl PathClaim {
-    /// Claim `path` (canonicalised through its directory, so two spellings of
-    /// one file match), or fail if another recorder holds it.
-    fn take(path: &Path) -> io::Result<Self> {
-        let abs = std::path::absolute(path)?;
-        let key = match (abs.parent(), abs.file_name()) {
-            (Some(dir), Some(name)) => dir.canonicalize().map_or(abs.clone(), |d| d.join(name)),
-            _ => abs.clone(),
-        };
-        let mut held = RECORDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if held.contains(&key) {
-            return Err(io::Error::new(
-                ErrorKind::AlreadyExists,
-                format!(
-                    "record_pcap {} is already being recorded by another task; use one file per task",
-                    path.display()
-                ),
-            ));
+/// Create `path`, or the first free numbered name next to it. Creating is
+/// atomic, so two recorders never share a file.
+fn create_numbered(path: &Path) -> io::Result<(File, PathBuf)> {
+    let mut name = path.to_path_buf();
+    for n in 1u32.. {
+        match File::create_new(&name) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let mut next = path.file_stem().unwrap_or_default().to_os_string();
+                next.push(format!("-{n}"));
+                if let Some(ext) = path.extension() {
+                    next.push(".");
+                    next.push(ext);
+                }
+                name.set_file_name(next);
+            }
+            file => return Ok((file?, name)),
         }
-        held.push(key.clone());
-        Ok(Self(key))
     }
-}
-
-impl Drop for PathClaim {
-    fn drop(&mut self) {
-        let mut held = RECORDING
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        held.retain(|p| *p != self.0);
-    }
+    Err(io::Error::from(ErrorKind::AlreadyExists))
 }
 
 impl PcapRecorder {
-    /// Record into a new file at `path` (truncated if it exists); `local` is
-    /// written as every record's destination. Fails, leaving the file alone, if
-    /// another recorder in this process is writing it.
+    /// Record into a new file at `path`, or, if that exists, at the first free
+    /// `name-1.pcap`, `name-2.pcap`, … next to it. `local` is written as every
+    /// record's destination.
     pub(crate) fn create(path: impl AsRef<Path>, local: SocketAddrV4) -> io::Result<Self> {
-        let claim = PathClaim::take(path.as_ref())?;
-        let file = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+        let (file, path) = create_numbered(path.as_ref())?;
+        let file = BufWriter::with_capacity(64 * 1024, file);
         let mut rec = Self::new(file, local, RECORD_SLOTS)?;
-        rec._claim = Some(claim);
+        rec.path = Some(path);
         Ok(rec)
+    }
+
+    /// The file being written.
+    pub(crate) fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Record into `out` through a ring of `slots` records.
@@ -975,7 +869,7 @@ impl PcapRecorder {
             overwritten,
             done,
             writer: Some(writer),
-            _claim: None,
+            path: None,
         })
     }
 
@@ -1031,17 +925,21 @@ pub struct RecordingSource<S: PacketSource> {
 }
 
 impl<S: PacketSource> RecordingSource<S> {
-    /// Record `inner` into a new file at `path` (truncated if it exists).
+    /// Record `inner` into a new file at `path`. An existing file is never
+    /// replaced: the recording then goes to the first free `name-1.pcap`,
+    /// `name-2.pcap`, … next to it ([`path`](Self::path) tells which).
     /// `local` is the host address written as the destination of every record.
-    ///
-    /// One file per recorder: fails with [`ErrorKind::AlreadyExists`] (and
-    /// leaves the file alone) while another recorder in this process — another
-    /// task's `record_pcap` — is writing `path`.
     pub fn create(inner: S, path: impl AsRef<Path>, local: SocketAddr) -> io::Result<Self> {
         Ok(Self {
             inner,
             recorder: PcapRecorder::create(path, v4_or_unspecified(local))?,
         })
+    }
+
+    /// The file being written (`None` after [`to_writer`](Self::to_writer)).
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.recorder.path()
     }
 
     /// Record `inner` into any writer (tests record into memory).
@@ -1171,7 +1069,7 @@ impl PcapReplaySource {
     }
 
     /// Pass paced datagrams through a capture ring of `slots` entries, as a
-    /// live [`CaptureSource`] does: each [`drain`](PacketSource::drain) first
+    /// live [`CaptureSource`](crate::CaptureSource) does: each [`drain`](PacketSource::drain) first
     /// moves every datagram that has come due into the ring (overwriting, and
     /// counting, the oldest when it is full), then hands out up to `max` from
     /// it and reports the rest as the backlog. Only affects `drain` of a
@@ -1761,28 +1659,6 @@ mod tests {
             now += step;
         }
         assert_eq!(got, (0..24).collect::<Vec<_>>(), "every record, in order");
-    }
-
-    /// Two recorders on one file would interleave and corrupt it: the second is
-    /// refused while the first records, and the path is free again once the
-    /// first finishes (finding 7).
-    #[test]
-    fn a_second_recorder_on_the_same_path_is_refused_until_the_first_finishes() {
-        let dir = std::env::temp_dir();
-        let name = format!("cu_mid360_one_file_{}.pcap", std::process::id());
-        let path = dir.join(&name);
-        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 56301);
-        let first = PcapRecorder::create(&path, local).expect("first recorder");
-        for same in [path.clone(), dir.join(".").join(&name)] {
-            match PcapRecorder::create(&same, local) {
-                Ok(_) => panic!("a second recorder on {} was allowed", same.display()),
-                Err(e) => assert!(e.to_string().contains("one file per task"), "{e}"),
-            }
-        }
-        assert_eq!(first.finish(), 0);
-        let again = PcapRecorder::create(&path, local).expect("free once the first finished");
-        drop(again);
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

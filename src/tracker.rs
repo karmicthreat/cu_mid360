@@ -90,6 +90,7 @@ impl StreamTracker {
         clock: DeviceClock,
         rx: RxTimebase,
         watch: Option<StreamWatch>,
+        discards_any_source: bool,
     ) -> Self {
         Self {
             who,
@@ -112,7 +113,7 @@ impl StreamTracker {
             #[cfg(test)]
             slow_loop_drains: 0,
             restart_pending: false,
-            discards_any_source: false,
+            discards_any_source,
             watch,
         }
     }
@@ -121,6 +122,12 @@ impl StreamTracker {
     #[cfg(test)]
     pub(crate) fn lost_total(&self) -> u64 {
         self.lost_total
+    }
+
+    /// As if the packet before the next one was `cnt`.
+    #[cfg(test)]
+    pub(crate) fn set_last_udp_cnt(&mut self, cnt: u16) {
+        self.last_udp_cnt = Some(cnt);
     }
 
     /// The source's counts as of the last poll or restart.
@@ -147,25 +154,21 @@ impl StreamTracker {
     /// for seconds between this task's `start()` and its first cycle. That
     /// cycle may therefore deliver nothing.
     ///
-    /// Only a buffering source is emptied, unless
-    /// [`discard_any_source`](Self::discard_any_source) was set.
+    /// Only a buffering source is emptied, unless `discards_any_source`.
     pub(crate) fn restart(&mut self, src: &mut dyn PacketSource) {
         self.rebase(src);
         self.restart_pending = true;
     }
 
-    /// Make [`restart`](Self::restart) empty any source, a socket read
-    /// directly included (the batch tasks).
-    pub(crate) fn discard_any_source(&mut self) {
-        self.discards_any_source = true;
-    }
-
     /// At the top of every cycle, before anything is delivered: after a
-    /// [`restart`](Self::restart), discard and re-baseline once more.
-    pub(crate) fn begin_cycle(&mut self, src: &mut dyn PacketSource) {
-        if std::mem::take(&mut self.restart_pending) {
+    /// [`restart`](Self::restart), discard and re-baseline once more. Returns
+    /// whether this is that first cycle.
+    pub(crate) fn begin_cycle(&mut self, src: &mut dyn PacketSource) -> bool {
+        let first = std::mem::take(&mut self.restart_pending);
+        if first {
             self.rebase(src);
         }
+        first
     }
 
     /// The work of [`restart`](Self::restart).
@@ -508,8 +511,9 @@ pub trait BatchTask: CuSrcTask + Sized {
         batch: &mut Self::Batch,
     ) -> bool;
 
-    /// After each drain; `accepted`: at least one datagram was taken.
-    fn after_drain(&mut self, _ctx: &CuContext, _now: CuTime, _accepted: bool) {}
+    /// After each drain; `alive`: a datagram was taken, or this is the first
+    /// cycle after a start.
+    fn after_drain(&mut self, _ctx: &CuContext, _now: CuTime, _alive: bool) {}
 }
 
 /// A batch task: each cycle it drains up to `T::CAPACITY` datagrams from its
@@ -580,7 +584,7 @@ impl<T: BatchTask> CuSrcTask for BatchSource<T> {
             return Ok(());
         };
         // After a start or re-provision, nothing queued before this cycle.
-        tracker.begin_cycle(src.as_mut());
+        let first = tracker.begin_cycle(src.as_mut());
         let batch = msg.payload_mut().get_or_insert_with(T::Batch::default);
         batch.reset();
         let mut accepted = false;
@@ -601,7 +605,7 @@ impl<T: BatchTask> CuSrcTask for BatchSource<T> {
         *batch.counts_mut() = counts;
         let quiet = batch.is_empty() && counts.is_quiet();
         let range = batch.time_range();
-        self.inner.after_drain(ctx, now, accepted);
+        self.inner.after_drain(ctx, now, accepted || first);
         // A quiet cycle leaves the (now empty) batch in place rather than
         // clearing it: it encodes to a few bytes, and the ~100 KiB payload is
         // built once instead of again after every quiet cycle.

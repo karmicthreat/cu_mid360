@@ -32,6 +32,7 @@
 
 use std::io;
 use std::net::{SocketAddr, SocketAddrV4, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -232,7 +233,8 @@ pub struct CaptureOptions {
     pub rx_timestamping: RxTimestamping,
     /// Delivery-ring slots.
     pub ring_slots: usize,
-    /// Record every received datagram to this pcap file.
+    /// Record every received datagram to this pcap file (an existing file is
+    /// kept; see [`CaptureSource::record_path`]).
     pub record_pcap: Option<String>,
     /// `SCHED_FIFO` priority 1–99 for the thread (Linux), `None` = unchanged.
     pub priority: Option<u8>,
@@ -271,6 +273,7 @@ pub struct CaptureSource {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     latency: Option<Arc<LatencyHistogram>>,
+    record_path: Option<PathBuf>,
 }
 
 impl CaptureSource {
@@ -298,6 +301,7 @@ impl CaptureSource {
             Some(path) => Some(PcapRecorder::create(path, local)?),
             None => None,
         };
+        let record_path = rec.as_ref().and_then(|r| r.path().map(Path::to_path_buf));
         let latency = opts
             .measure_latency
             .then(|| Arc::new(LatencyHistogram::default()));
@@ -328,6 +332,7 @@ impl CaptureSource {
             stop,
             thread: Some(thread),
             latency,
+            record_path,
         })
     }
 
@@ -340,6 +345,13 @@ impl CaptureSource {
     /// The locally bound address.
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+
+    /// The file being recorded, if `record_pcap` was set: that path, or the
+    /// first free numbered name next to it if the file existed.
+    #[must_use]
+    pub fn record_path(&self) -> Option<&Path> {
+        self.record_path.as_deref()
     }
 
     /// The wake-up → ring-push histogram, if `measure_latency` was set.

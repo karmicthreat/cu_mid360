@@ -18,9 +18,10 @@ use cu29::prelude::*;
 use crate::capture::Stream;
 use crate::config::Mid360Config;
 use crate::control::parse_frame;
-use crate::ingest::{PacketSource, RxTimestamping, open_source};
+use crate::ingest::PacketSource;
 use crate::protocol::{StateInfo, parse_state_tlv};
 use crate::ratelimit::RateLimiter;
+use crate::source::TaskSource;
 
 /// `cmd_id` of the lidar's state/health push.
 const CMD_PUSH_STATE: u16 = 0x0102;
@@ -89,8 +90,9 @@ impl From<StateInfo> for Mid360HealthStatus {
 #[derive(Reflect)]
 pub struct Mid360Health {
     #[reflect(ignore)]
-    source: Option<Box<dyn PacketSource>>,
-    state_bind: String,
+    cfg: Mid360Config,
+    #[reflect(ignore)]
+    source: TaskSource,
     // --- runtime liveness state (not part of the reflected config) ---
     #[reflect(ignore)]
     last_state_at: Option<CuTime>,
@@ -107,25 +109,24 @@ pub struct Mid360Health {
 impl Freezable for Mid360Health {}
 
 impl Mid360Health {
-    /// Assemble the task around an already-constructed [`PacketSource`]. Shared by
-    /// [`new`](CuSrcTask::new) and [`with_source`](Self::with_source).
-    fn from_config(cfg: Mid360Config, source: Box<dyn PacketSource>) -> Self {
-        Self {
-            source: Some(source),
-            state_bind: cfg.state_bind,
+    /// Build around `source` or (if `None`) the source the config names.
+    fn assemble(cfg: Mid360Config, source: Option<Box<dyn PacketSource>>) -> CuResult<Self> {
+        Ok(Self {
+            source: TaskSource::new(&cfg, Stream::State, source)?,
+            cfg,
             last_state_at: None,
             stale_rl: RateLimiter::warn_default(),
             parse_rl: RateLimiter::warn_default(),
             restart_pending: false,
-        }
+        })
     }
 
     /// On a capture ring (a source reporting
     /// [`ring_slots`](PacketSource::ring_slots)), drop the state frames it
-    /// holds: they are stale. A socket read directly is left as it is. The health task reads no capture counters, so there is no
-    /// baseline to take. Returns whether the source is a ring.
+    /// holds: they are stale. A socket read directly is left as it is. The health
+    /// task reads no capture counters, so there is no baseline to take. Returns whether the source is a ring.
     fn discard_queued(&mut self) -> bool {
-        match self.source.as_mut() {
+        match self.source.get() {
             Some(src) if src.ring_slots().is_some() => {
                 src.discard_queued();
                 true
@@ -142,10 +143,7 @@ impl Mid360Health {
         config: Option<&ComponentConfig>,
         source: Box<dyn PacketSource>,
     ) -> CuResult<Self> {
-        Ok(Self::from_config(
-            Mid360Config::from_component(config)?,
-            source,
-        ))
+        Self::assemble(Mid360Config::from_component(config)?, Some(source))
     }
 }
 
@@ -163,25 +161,18 @@ impl CuSrcTask for Mid360Health {
     type Output<'m> = output_msg!(Mid360HealthStatus);
 
     fn new(config: Option<&ComponentConfig>, _res: Self::Resources<'_>) -> CuResult<Self> {
-        let cfg = Mid360Config::from_component(config)?;
-        // Route the state plane through the same ingest seam as lidar/imu: it gets
-        // the wider "no data this cycle" error fold (WouldBlock/ECONNREFUSED/
-        // ECONNRESET/TimedOut → Ok(None)) and becomes injectable for tests.
-        // `record_pcap` / `replay_pcap` apply here too; receive stamps are not
-        // used on the state plane.
-        let source = open_source(&cfg, &cfg.state_bind, RxTimestamping::Off, Stream::State)
-            .map_err(|e| CuError::new_with_cause("mid360: open state source", e))?;
-        Ok(Self::from_config(cfg, source))
+        Self::assemble(Mid360Config::from_component(config)?, None)
     }
 
     fn start(&mut self, ctx: &CuContext) -> CuResult<()> {
+        self.source.start(&self.cfg)?;
         // Seed the liveness clock so a never-pushing lidar eventually goes stale.
         self.last_state_at = Some(ctx.now());
         // A capture thread has been filling its ring since the task was built:
         // drop that, and again on the first cycle (other tasks' bring-up can
         // block for seconds in between).
         self.restart_pending = self.discard_queued();
-        debug!(ctx, "mid360 health: listening on {}", &self.state_bind);
+        debug!(ctx, "mid360 health: listening on {}", &self.cfg.state_bind);
         Ok(())
     }
 
@@ -194,7 +185,7 @@ impl CuSrcTask for Mid360Health {
         }
         // State frames are a 24-byte control header + a 401-byte TLV payload.
         let mut buf = [0u8; 1024];
-        let recv = match self.source.as_mut() {
+        let recv = match self.source.get() {
             Some(src) => src.recv(&mut buf),
             None => {
                 new_msg.clear_payload();
@@ -254,8 +245,8 @@ impl CuSrcTask for Mid360Health {
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // Passive listener — release the bound state port promptly on shutdown.
-        self.source = None;
+        // Releases the port and finishes a recording; `start()` opens it again.
+        self.source.stop();
         debug!(ctx, "mid360 health: stopped");
         Ok(())
     }
@@ -433,13 +424,5 @@ mod tests {
         assert!(p.push(&state_frame(1), from, None, None));
         let msg = drive_with(&mut task, &ctx);
         assert_eq!(msg.payload().map(|h| h.work_state), Some(1), "fresh state");
-    }
-
-    #[test]
-    fn stop_releases_socket() {
-        let mut task = task_with(vec![]);
-        let (ctx, _mock) = CuContext::new_mock_clock();
-        task.stop(&ctx).expect("stop ok");
-        assert!(task.source.is_none(), "stop() releases the bound socket");
     }
 }

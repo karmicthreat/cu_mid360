@@ -47,18 +47,15 @@ impl BatchTask for Mid360Imu {
         config: Option<&ComponentConfig>,
         source: Option<Box<dyn PacketSource>>,
     ) -> CuResult<Self> {
-        let mut task = Self::assemble(
+        Self::assemble(
             Mid360Config::imu_batch_from_component(config)?,
             source,
             true,
-        )?;
-        // A batch task begins on fresh data from a socket read directly too.
-        task.tracker.discard_any_source();
-        Ok(task)
+        )
     }
 
     fn parts(&mut self) -> (Option<&mut Box<dyn PacketSource>>, &mut StreamTracker) {
-        (self.source.as_mut(), &mut self.tracker)
+        (self.source.get(), &mut self.tracker)
     }
 
     fn take(

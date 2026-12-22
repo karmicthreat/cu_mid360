@@ -47,18 +47,15 @@ impl BatchTask for Mid360Lidar {
         config: Option<&ComponentConfig>,
         source: Option<Box<dyn PacketSource>>,
     ) -> CuResult<Self> {
-        let mut task = Self::assemble(
+        Self::assemble(
             Mid360Config::point_batch_from_component(config)?,
             source,
             true,
-        )?;
-        // A batch task begins on fresh data from a socket read directly too.
-        task.tracker.discard_any_source();
-        Ok(task)
+        )
     }
 
     fn parts(&mut self) -> (Option<&mut Box<dyn PacketSource>>, &mut StreamTracker) {
-        (self.source.as_mut(), &mut self.tracker)
+        (self.source.get(), &mut self.tracker)
     }
 
     fn take(
@@ -97,9 +94,10 @@ impl BatchTask for Mid360Lidar {
         true
     }
 
-    fn after_drain(&mut self, ctx: &CuContext, now: CuTime, accepted: bool) {
-        // Only an accepted CartesianHigh packet proves the point stream useful.
-        if accepted {
+    fn after_drain(&mut self, ctx: &CuContext, now: CuTime, alive: bool) {
+        // Only an accepted CartesianHigh packet proves the point stream useful;
+        // a start gets the full stall timeout.
+        if alive {
             self.last_point_at = Some(now);
         } else {
             self.maybe_self_heal(ctx, now);
