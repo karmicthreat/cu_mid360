@@ -14,6 +14,8 @@
 
 use cu29::bincode::{Decode, Encode};
 use cu29::prelude::*;
+use cu29::units::si::f32::ThermodynamicTemperature;
+use cu29::units::si::thermodynamic_temperature::degree_celsius;
 
 use crate::capture::Stream;
 use crate::config::Mid360Config;
@@ -34,15 +36,13 @@ pub const STATE_STALE_NANOS: u64 = 5_000_000_000;
 ///
 /// A fresh payload type (no ABI-frozen inner type, unlike
 /// [`crate::Mid360PointCloud`]), so deriving `Encode`/`Decode` is fine here.
-/// Mirrors [`StateInfo`] field-for-field; the wire units are named in the field
-/// suffixes (`_centideg`, `_ns`).
+/// Mirrors [`StateInfo`] field for field.
 #[derive(
     Default,
     Clone,
     Copy,
     Debug,
     PartialEq,
-    Eq,
     serde::Serialize,
     serde::Deserialize,
     Encode,
@@ -52,8 +52,8 @@ pub const STATE_STALE_NANOS: u64 = 5_000_000_000;
 pub struct Mid360HealthStatus {
     /// Device work state (`0x8006`); 1 = normal/sampling.
     pub work_state: u8,
-    /// Core temperature in 0.01 °C (`0x8007`); e.g. `7234` = 72.34 °C.
-    pub core_temp_centideg: i32,
+    /// Core temperature (`0x8007`).
+    pub core_temp: ThermodynamicTemperature,
     /// Packed diagnostic-status bitfield (`0x800E`).
     pub lidar_diag_status: u16,
     /// Eight Health-Monitoring-System fault codes (`0x8011`).
@@ -72,7 +72,9 @@ impl From<StateInfo> for Mid360HealthStatus {
     fn from(s: StateInfo) -> Self {
         Self {
             work_state: s.work_state,
-            core_temp_centideg: s.core_temp_centideg,
+            core_temp: ThermodynamicTemperature::new::<degree_celsius>(
+                s.core_temp_centideg as f32 / 100.0,
+            ),
             lidar_diag_status: s.lidar_diag_status,
             hms_code: s.hms_code,
             local_time_ns: s.local_time_ns,
@@ -303,7 +305,7 @@ mod tests {
         // health stream — pin it so a future field add/reorder is caught.
         let h = Mid360HealthStatus {
             work_state: 1,
-            core_temp_centideg: -1234,
+            core_temp: ThermodynamicTemperature::new::<degree_celsius>(-12.34),
             lidar_diag_status: 0xBEEF,
             hms_code: [1, 2, 3, 4, 5, 6, 7, 8],
             local_time_ns: 0x0001_7269_10FF_618C,
@@ -332,7 +334,7 @@ mod tests {
         };
         let h = Mid360HealthStatus::from(info);
         assert_eq!(h.work_state, 1);
-        assert_eq!(h.core_temp_centideg, 7234);
+        assert!((h.core_temp.get::<degree_celsius>() - 72.34).abs() < 1e-3);
         assert_eq!(h.lidar_diag_status, 0xBEEF);
         assert_eq!(h.hms_code, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(h.time_offset_ns, -3);

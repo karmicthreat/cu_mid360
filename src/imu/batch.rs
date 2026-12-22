@@ -1,6 +1,9 @@
 //! [`Mid360ImuBatchSource`]: every IMU sample since the previous cycle.
 
 use cu29::prelude::*;
+use cu29::units::si::acceleration::meter_per_second_squared;
+use cu29::units::si::angular_velocity::radian_per_second;
+use cu29::units::si::f32::{Acceleration, AngularVelocity};
 
 use super::Mid360Imu;
 use crate::batch::{IMU_BATCH_CAPACITY, Mid360ImuBatch, Mid360ImuSample};
@@ -78,8 +81,10 @@ impl BatchTask for Mid360Imu {
         tracker.note(now, wall_ns, &h, dg);
         // Never full: at most CAPACITY datagrams per drain.
         let _ = batch.push(Mid360ImuSample {
-            gyro_rad_s: s.gyro_rad_s,
-            acc_mps2: s.acc_mps2(),
+            gyro: s.gyro_rad_s.map(AngularVelocity::new::<radian_per_second>),
+            accel: s
+                .acc_mps2()
+                .map(Acceleration::new::<meter_per_second_squared>),
             device_ns: h.timestamp_ns,
             // Set once the whole batch is observed (`StreamTracker::settle`).
             time: CuTime::default(),
@@ -126,7 +131,7 @@ mod tests {
             let b = out.0.payload().expect("batch");
             assert_eq!((b.count(), b.counts.backlog as usize), (n, backlog));
             for s in b.samples() {
-                assert!((s.acc_mps2[2] - 9.806_65).abs() < 1e-5, "g → m/s²");
+                assert!((s.accel[2].raw() - 9.806_65).abs() < 1e-5, "g → m/s²");
                 assert_eq!(s.device_ns, u64::from(s.udp_cnt) * 5_000_000);
                 // Unsynced, no receive stamps (`min_offset`, the batch
                 // default): device stamp + one estimate, the newest sample of

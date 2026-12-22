@@ -23,6 +23,7 @@
 use cu_sensor_payloads::PointCloudSoa;
 use cu29::bincode::{Decode, Encode};
 use cu29::prelude::*;
+use cu29::units::si::f32::{Acceleration, AngularVelocity};
 
 use crate::ingest::{CaptureCounts, RxStampKind};
 use crate::lidar::{MAX_POINTS, to_point_cloud};
@@ -88,11 +89,11 @@ impl BatchCounts {
 /// One IMU sample of a [`Mid360ImuBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, Encode, Decode)]
 pub struct Mid360ImuSample {
-    /// Angular rate, rad/s (x, y, z), in the IMU frame (see
+    /// Angular rate (x, y, z), in the IMU frame (see
     /// [`crate::protocol::GRAVITY_MPS2`] for the frame).
-    pub gyro_rad_s: [f32; 3],
-    /// Acceleration, m/s² (x, y, z).
-    pub acc_mps2: [f32; 3],
+    pub gyro: [AngularVelocity; 3],
+    /// Acceleration (x, y, z).
+    pub accel: [Acceleration; 3],
     /// Lidar time of the sample, ns (epoch per `synced`).
     pub device_ns: u64,
     /// `device_ns` mapped to copper time by the stream's `DeviceClock`.
@@ -409,6 +410,8 @@ impl CuTask for Mid360StatsRelay {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cu29::units::si::acceleration::meter_per_second_squared;
+    use cu29::units::si::angular_velocity::radian_per_second;
 
     fn info(t: u64, step: u32) -> Mid360PacketInfo {
         Mid360PacketInfo {
@@ -503,8 +506,8 @@ mod tests {
 
         let mut i = Mid360ImuBatch::default();
         i.push(Mid360ImuSample {
-            gyro_rad_s: [0.1, 0.2, 0.3],
-            acc_mps2: [0.0, 0.0, 9.8],
+            gyro: [0.1, 0.2, 0.3].map(AngularVelocity::new::<radian_per_second>),
+            accel: [0.0, 0.0, 9.8].map(Acceleration::new::<meter_per_second_squared>),
             device_ns: 5,
             time: CuTime::from_nanos(6),
             rx_ns: 7,
