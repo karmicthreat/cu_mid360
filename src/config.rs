@@ -48,6 +48,10 @@ pub struct Mid360Config {
     /// If true, send the work-mode "start" command (part of `auto_configure`,
     /// or on its own if `lidar_ip` is set).
     pub start_streaming: bool,
+    /// If true, `stop()` puts the lidar in idle, which also stops its motor; the
+    /// next start then takes several seconds. Needs `auto_configure` and
+    /// `start_streaming`. Default false: the lidar keeps running.
+    pub idle_on_stop: bool,
     /// Whether to request IMU data when configuring/starting.
     pub enable_imu: bool,
     /// `motor_speed`: `normal` | `low` | `high` (Mid-360S and Mid-360L). Sent
@@ -274,6 +278,12 @@ impl Mid360Config {
                 "mid360: auto_configure needs host_ip, this host's address on the lidar's subnet",
             ));
         }
+        let idle_on_stop = get(c, "idle_on_stop")?.unwrap_or(false);
+        if idle_on_stop && !(auto_configure && start_streaming) {
+            return Err(CuError::from(
+                "mid360: idle_on_stop needs auto_configure and start_streaming",
+            ));
+        }
         if start_streaming && !auto_configure && lidar_ip.is_none() {
             return Err(CuError::from(
                 "mid360: start_streaming needs lidar_ip, or auto_configure to find the lidar",
@@ -291,6 +301,7 @@ impl Mid360Config {
             host_prefix_len: get_in_range(c, "host_prefix_len", 0..=32)?.unwrap_or(24),
             auto_configure,
             start_streaming,
+            idle_on_stop,
             enable_imu: get(c, "enable_imu")?.unwrap_or(true),
             motor_speed,
             point_rate,
@@ -474,6 +485,7 @@ mod tests {
         for (keys, missing) in [
             (r#""auto_configure": true"#, "needs host_ip"),
             (r#""start_streaming": true"#, "needs lidar_ip"),
+            (r#""idle_on_stop": true"#, "needs auto_configure"),
         ] {
             let e = Mid360Config::from_component(Some(&ron_config(keys))).expect_err(keys);
             assert!(e.to_string().contains(missing), "{e}");

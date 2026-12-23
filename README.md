@@ -93,7 +93,7 @@ runtime: (rate_target_hz: 3000),
   `Mid360Imu`, time is when the packet was read. [Time](#time) has the settings to
   change that.
 - **Stop and start.** A stop closes the socket and finishes the recording. A start
-  opens them again.
+  opens them again. The lidar keeps running, unless you set `idle_on_stop`.
 - **Reflection.** For Copper's remote debugging, turn on the `reflect` feature.
 
 ## Use without Copper
@@ -191,6 +191,7 @@ Every key is optional. A value of the wrong type or out of range is an error at 
 | `host_prefix_len` | `24` | lidar subnet's CIDR prefix; sets the subnet-directed discovery broadcast |
 | `auto_configure` | `false` | on start: discover + set this host as the point/IMU destination |
 | `start_streaming` | `false` | also start the lidar. Needs `auto_configure` or `lidar_ip` |
+| `idle_on_stop` | `false` | put the lidar in idle when the task stops. This stops its motor, so the next start takes several seconds. By default the lidar keeps running and sending. Needs `auto_configure` and `start_streaming` |
 | `enable_imu` | `true` | request IMU data when configuring/starting |
 | `motor_speed` | *(left as it is)* | `normal`, `low` (Mid-360S; Livox's documents disagree about the Mid-360L) or `high` (Mid-360L). Needs `auto_configure` |
 | `point_rate` | *(left as it is)* | `50000`, `80000` or `100000` points per second (Mid-360L). Needs `auto_configure` |

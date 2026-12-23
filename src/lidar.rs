@@ -247,11 +247,11 @@ impl Mid360Lidar {
         self.owns_device && self.cfg.auto_configure
     }
 
-    /// The lidar to put in idle on `stop()`: only one this task started, as
-    /// only then does the next `start()` wake it again.
+    /// The lidar to put in idle on `stop()`, if `idle_on_stop` asks for it: only
+    /// one this task started, as only then does the next `start()` wake it again.
     fn stop_target(&self) -> Option<Ipv4Addr> {
         self.known_lidar_ip
-            .filter(|_| self.provisions() && self.cfg.start_streaming)
+            .filter(|_| self.cfg.idle_on_stop && self.provisions() && self.cfg.start_streaming)
     }
 
     /// Bring the lidar up as configured. Best-effort: a failure is logged, as
@@ -424,10 +424,10 @@ impl CuSrcTask for Mid360Lidar {
     }
 
     fn stop(&mut self, ctx: &CuContext) -> CuResult<()> {
-        // If this task started the lidar, best-effort tell it to
-        // stop sampling so it doesn't keep blasting UDP at a host port we're about
-        // to release. Blocking is acceptable here (the hot loop is done); bounded by
-        // SHUTDOWN_TIMEOUT (short: a missed reply is harmless).
+        // The lidar keeps running, so the next start has data at once. With
+        // `idle_on_stop`, best-effort tell it to stop. Blocking is acceptable here
+        // (the hot loop is done); bounded by SHUTDOWN_TIMEOUT (short: a missed
+        // reply is harmless).
         if let Some(ip) = self.stop_target()
             && let Err(e) = control::stop_streaming(ip, self.cfg.cmd_port, SHUTDOWN_TIMEOUT)
         {
@@ -1007,11 +1007,16 @@ mod tests {
     }
 
     #[test]
-    fn stop_idles_only_a_lidar_this_task_started() {
+    fn stop_idles_the_lidar_only_when_asked_and_started_here() {
         let (ctx, _mock) = CuContext::new_mock_clock();
-        for (start_streaming, want) in [(true, vec![1, 2, 1]), (false, vec![])] {
+        for (start_streaming, idle_on_stop, want) in [
+            (true, true, vec![1, 2, 1]),
+            (true, false, vec![1, 1]),
+            (false, true, vec![]),
+        ] {
             let (port, settings) = fake_lidar();
             let mut task = owner(start_streaming, port);
+            task.cfg.idle_on_stop = idle_on_stop;
             task.start(&ctx).unwrap();
             task.stop(&ctx).unwrap();
             task.start(&ctx).unwrap();
