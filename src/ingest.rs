@@ -146,8 +146,8 @@ pub enum RxTimestamping {
     /// Kernel software receive stamps (`SOF_TIMESTAMPING_RX_SOFTWARE`).
     Software,
     /// NIC hardware stamps (`SOF_TIMESTAMPING_RX_HARDWARE | RAW_HARDWARE`).
-    /// Assumes something else (e.g. `ptp4l`) has enabled stamping on the card;
-    /// falls back to the software stamp when none arrives
+    /// Something else must have enabled stamping of all packets on the card
+    /// (`ptp4l` may enable it for PTP packets only); falls back to the software stamp when none arrives
     /// ([`SourceEvent::NoHardwareStamps`]).
     Hardware,
 }

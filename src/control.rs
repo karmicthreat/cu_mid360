@@ -568,8 +568,7 @@ pub fn start_streaming(
 
 /// Set work mode to "idle", the inverse of [`start_streaming`]: the lidar stops
 /// sampling and sending points and IMU data, but still answers commands.
-///
-// Not yet checked against a real lidar.
+/// After a start, data takes a few seconds to come back (about 6 s measured).
 pub fn stop_streaming(lidar_ip: Ipv4Addr, cmd_port: u16, timeout: Duration) -> io::Result<Applied> {
     let entries: [(u16, &[u8]); 1] = [(KEY_WORK_MODE, &[WORK_MODE_IDLE])];
     set_params(lidar_ip, cmd_port, &entries, timeout)
@@ -578,7 +577,8 @@ pub fn stop_streaming(lidar_ip: Ipv4Addr, cmd_port: u16, timeout: Duration) -> i
 /// Set the motor speed (Mid-360S and Mid-360L). A lidar without the setting
 /// rejects it, which is an error here.
 ///
-// Not yet checked against a real lidar; nor are the three functions below.
+// A Mid-360 rejects this and the three below (0x20, not supported). Not yet
+// checked against a Mid-360S or Mid-360L, which should accept them.
 pub fn set_motor_speed(
     lidar_ip: Ipv4Addr,
     cmd_port: u16,

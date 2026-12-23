@@ -23,8 +23,9 @@ use crate::timebase::{saturate_i64, saturate_u32};
 /// Default window length: 1 s of host time.
 pub const DEFAULT_WINDOW_NS: u64 = 1_000_000_000;
 /// Default tolerance on device-stamp spacing before a packet counts as a
-/// `stamp_gap_error`: 10 µs (two point periods at 5 µs/point).
-pub const DEFAULT_STAMP_GAP_TOLERANCE_NS: u64 = 10_000;
+/// `stamp_gap_error`: 100 µs. A healthy lidar's clock can step by 20 µs, and
+/// sometimes 40 µs, between packets; a missing packet moves it by 480 µs.
+pub const DEFAULT_STAMP_GAP_TOLERANCE_NS: u64 = 100_000;
 /// Points per CartesianHigh packet on a healthy Mid-360.
 pub const EXPECTED_DOT_NUM: u16 = 96;
 
@@ -169,8 +170,8 @@ pub struct Mid360StreamStats {
 
 /// Nominal device-stamp spacing to the *next* packet: the packet's span plus
 /// one point period (the next packet's first point follows the last point by
-/// one period) — e.g. 475 µs + 5 µs = 480 µs for 96 points, exactly what both
-/// captures show. `None` when the header gives no span (`time_interval == 0`).
+/// one period) — e.g. 475 µs + 5 µs = 480 µs for 96 points. Real spacing is
+/// that, or a little more (see [`DEFAULT_STAMP_GAP_TOLERANCE_NS`]). `None` when the header gives no span (`time_interval == 0`).
 fn nominal_spacing_ns(h: &Header) -> Option<u64> {
     let span = h.time_interval_ns();
     if span == 0 {
@@ -520,7 +521,7 @@ mod tests {
                 (13, 3 * p, None), // 1 lost; spacing 2p matches → no gap error
                 (13, 3 * p, None), // duplicate
                 (12, 2 * p, None), // reordered (old)
-                (14, 4 * p + 20_000, None), // +20 µs → gap error
+                (14, 4 * p + 200_000, None), // +200 µs → gap error
                 (15, 4 * p, None), // backwards
             ],
         );
@@ -530,6 +531,27 @@ mod tests {
         assert_eq!(s.reordered, 1);
         assert_eq!(s.stamp_gap_errors, 1);
         assert_eq!(s.stamp_backward, 1);
+    }
+
+    /// A healthy lidar's clock steps by 20 or 40 µs; a packet missing without a
+    /// gap in `udp_cnt` is a fault.
+    #[test]
+    fn small_clock_steps_are_not_gap_errors() {
+        let p = 480_000u64;
+        for (step, errors) in [(20_000, 0), (40_000, 0), (p, 1)] {
+            let mut acc = StreamStatsAccumulator::new(
+                DEFAULT_WINDOW_NS,
+                DEFAULT_STAMP_GAP_TOLERANCE_NS,
+                Some(96),
+                StatsLimits::default(),
+            );
+            feed(
+                &mut acc,
+                &[(0, 0, None), (1, p + step, None), (2, 2 * p + step, None)],
+            );
+            let s = acc.poll(DEFAULT_WINDOW_NS).unwrap();
+            assert_eq!(s.stamp_gap_errors, errors, "step of {step} ns");
+        }
     }
 
     #[test]

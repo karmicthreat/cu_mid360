@@ -354,7 +354,6 @@ impl Mid360Lidar {
             "mid360 lidar: point stream stalled (>{} s with no packet); re-provisioning",
             STALL_TIMEOUT_NANOS / 1_000_000_000
         );
-        // Not yet checked against a real stalled lidar.
         match self.provision(SELF_HEAL_TIMEOUT) {
             // Re-pin the (possibly newly discovered) lidar.
             Ok(ip) => self.source.pin(ip),

@@ -36,15 +36,21 @@ from. The comment in the RON file says what to change for a real lidar.
 
 ## Status
 
-- Tested on a real Mid-360: points and IMU. Discovery and setup were tested too, but
-  the command code has changed since and has not been tried again on a real lidar.
+- Tested on a real Mid-360 (firmware 13.18.2.44): discovery and setup, points, IMU
+  and health, stop and start, recovery from a stalled stream, the batch tasks,
+  capture threads, and PTP sync with software timestamps.
+- **Known problem with PTP:** if sync starts while the driver runs, the message times
+  can jump far into the future. A Mid-360 reports sync about a second before its clock
+  changes, and `anchor` keeps the old clock. Until this is fixed, set `clock_synced`
+  to `host_now` if you use PTP.
 - **Not yet tested on a real Mid-360S or Mid-360L.** They use the same protocol,
   and support for them follows Livox's documents. There is a report of a Mid-360S
   that sends data but answers no commands; if yours does that,
   [set it up another way](#set-up-the-lidar) and only listen.
-- Not yet tested on any real lidar: motor speed and point rate, stopping the
-  stream, the batch tasks and capture threads, PTP-synced time, hardware receive
-  timestamps, and recovery from a stalled stream.
+- Not yet tested on any real lidar: setting the motor speed and point rate (a Mid-360
+  rejects both), hardware receive timestamps, and GPS sync.
+- When a Mid-360 loses its PTP master, it still reports PTP sync, so `expect_synced`
+  does not notice. Its fault codes (`hms_code`) do show it.
 - One lidar per network. Only the CartesianHigh point format is supported.
 
 ## Use with Copper
@@ -197,7 +203,7 @@ Every key is optional. A value of the wrong type or out of range is an error at 
 
 | Key | Default | Meaning |
 |---|---|---|
-| `rx_timestamping` | `off` (`software` with the capture thread) | `software` = kernel receive stamps (`CLOCK_REALTIME`); `hardware` = NIC stamps (assumes `ptp4l` enabled RX stamping on the card; falls back to software, logged once). **Linux only** — elsewhere stamps are absent (one warning) |
+| `rx_timestamping` | `off` (`software` with the capture thread) | `software` = kernel receive stamps (`CLOCK_REALTIME`); `hardware` = NIC stamps (the card must stamp **all** packets, e.g. `hwstamp_ctl -r 1`; `ptp4l` may turn it on for PTP packets only; falls back to software, logged once). **Linux only** — elsewhere stamps are absent (one warning) |
 | `rx_hardware_is_copper_time` | `false` | the NIC's PTP hardware clock *is* the copper timebase, so `hardware` receive stamps may be used as copper time (by `min_offset`); otherwise hardware stamps only feed the statistics |
 | `clock_synced` | `anchor` (lidar, both batch tasks), `host_now` (plain IMU) | synced (PTP/GPS) packets: `anchor` = first-packet anchor + device deltas; `passthrough` = the device stamp *is* copper time, both clamped monotonic; `host_now` = ignore the device stamp, use `ctx.now()` (in a batch task: one time for the whole cycle). Use `passthrough` when copper runs on the same master clock as the lidar; with `anchor`, the point and IMU tasks each anchor on their own first packet, so their timelines can differ by the transit-time difference of those packets |
 | `clock_unsynced` | `host_now` (`min_offset` in batch tasks) | unsynced packets: `host_now` = `ctx.now()` (in a batch task: one time for the whole cycle); `min_offset` = device stamp + a sliding-window minimum of (receive time − device time) |
@@ -211,7 +217,7 @@ A window that breaks a limit logs a warning.
 | Key | Default | Meaning |
 |---|---|---|
 | `stats_window_ms` | `1000` | watchdog-statistics window |
-| `stamp_gap_tolerance_ns` | `10000` | allowed deviation of consecutive device-stamp spacing from nominal (`time_interval` + one point period = 480 µs) |
+| `stamp_gap_tolerance_ns` | `100000` | allowed deviation of consecutive device-stamp spacing from nominal (`time_interval` + one point period; 480 µs at 200,000 points/s). A healthy lidar's clock can step by 20–40 µs |
 | `expect_synced` | `false` | breach if any packet in a window is unsynced |
 | `max_transit_ns` | *(off)* | breach if receive stamp − device stamp exceeds this |
 | `max_transit_spread_ns` | *(off)* | breach if transit max − min in a window exceeds this |
