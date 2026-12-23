@@ -18,19 +18,22 @@
 <text x="421.9" y="163.6" font-size="12" fill="#666666" text-anchor="start" font-weight="400">last</text>
 <line x1="70.0" y1="340.0" x2="438.4" y2="205.9" stroke="#257de0" stroke-width="2" stroke-dasharray="6 4"/>
 <circle cx="438.4" cy="205.9" r="6" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
-<text x="450.4" y="225.9" font-size="13" fill="#191919" text-anchor="start" font-weight="400">predicted</text>
-<circle cx="465.3" cy="186.7" r="6" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
-<text x="477.3" y="184.7" font-size="13" fill="#191919" text-anchor="start" font-weight="400">measured</text>
-<line x1="438.4" y1="205.9" x2="465.3" y2="186.7" stroke="#191919" stroke-width="1.5" />
-<text x="590.0" y="84.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">1  Direction</text>
-<text x="608.0" y="103.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">weighted sum of the last four</text>
-<text x="608.0" y="122.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">directions of this laser</text>
-<text x="590.0" y="152.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">2  Range</text>
-<text x="608.0" y="171.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">goes on as it changed last</text>
-<text x="590.0" y="201.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">3  Largest coordinate</text>
-<text x="608.0" y="220.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">store measured − predicted</text>
-<text x="590.0" y="250.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">4  Other two coordinates</text>
-<text x="608.0" y="269.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">follow from 1 and 3; store</text>
-<text x="608.0" y="288.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">the few mm left over</text>
+<text x="436.4" y="235.9" font-size="13" fill="#191919" text-anchor="end" font-weight="400">predicted</text>
+<line x1="438.4" y1="205.9" x2="504.1" y2="182.0" stroke="#b8b8b8" stroke-width="1.5" />
+<circle cx="438.4" cy="205.9" r="6" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
+<circle cx="502.2" cy="176.7" r="6" fill="#f47230" stroke="#ffffff" stroke-width="1.5"/>
+<text x="512.2" y="168.7" font-size="13" fill="#191919" text-anchor="start" font-weight="400">measured</text>
+<text x="475.5" y="230.3" font-size="12" fill="#191919" text-anchor="start" font-weight="400">difference in range:</text>
+<text x="475.5" y="246.3" font-size="12" fill="#666666" text-anchor="start" font-weight="400">this is what is stored</text>
+<text x="620.0" y="84.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">1  Direction</text>
+<text x="638.0" y="103.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">weighted sum of the last four</text>
+<text x="638.0" y="122.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">directions of this laser</text>
+<text x="620.0" y="152.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">2  Range</text>
+<text x="638.0" y="171.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">goes on as it changed last</text>
+<text x="620.0" y="201.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">3  Largest coordinate</text>
+<text x="638.0" y="220.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">store measured − predicted</text>
+<text x="620.0" y="250.0" font-size="14" fill="#191919" text-anchor="start" font-weight="600">4  Other two coordinates</text>
+<text x="638.0" y="269.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">follow from 1 and 3; store</text>
+<text x="638.0" y="288.0" font-size="12.5" fill="#666666" text-anchor="start" font-weight="400">the few mm left over</text>
 <text x="24.0" y="388.0" font-size="11" fill="#666666" text-anchor="start" font-weight="400">Sketch: angles and distances are exaggerated</text>
 </svg>

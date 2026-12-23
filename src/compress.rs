@@ -18,10 +18,8 @@
 //! coordinate was; then the other two follow from the direction to within a few
 //! millimetres. The differences are packed with [`pco`].
 //!
-//! **Single and dual return.** Points are taken as single return, which is all
-//! the Mid-360 is known to send. For a stream in which slots `2k` and `2k + 1`
-//! are two echoes of one pulse, see [`CompressedWriter::dual_return`]. The wrong
-//! choice costs space, never data. Each block says which it is.
+//! Points are taken as single return, the only mode of the Mid-360. Other data costs
+//! space, but is kept exactly.
 //!
 //! **Same numbers everywhere.** The decoder repeats the encoder's `f64`
 //! arithmetic, so it uses only operations that IEEE 754 defines exactly
@@ -36,7 +34,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use pco::data_types::Number;
-use pco::standalone::{simple_compress, simple_decompress_into};
+use pco::standalone::{DecompressorItem, FileDecompressor, simple_compress};
 use pco::{ChunkConfig, DeltaSpec};
 
 use crate::ingest::{RxStamp, RxStampKind};
@@ -73,8 +71,7 @@ const LASERS: usize = 4;
 /// Level 3 takes about as long and a fifth more space; higher levels gain nothing.
 const PCO_LEVEL: usize = 8;
 
-// What a reader accepts, to bound its memory (pco may take some 100 MB for a
-// forged column). Part of the format: lowering one makes old files unreadable.
+// What a reader accepts, to bound its memory. Part of the format: lowering one makes old files unreadable.
 
 const MAX_PAYLOAD: usize = 65_507;
 const MAX_DATAGRAMS: usize = 65_536;
@@ -83,6 +80,9 @@ const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BODY: usize = 16 * 1024 * 1024;
 const MAX_ORDER: usize = 8;
 const MAX_LASERS: usize = 8;
+
+/// A range that changed by more than this part of it met an edge.
+const EDGE: f64 = 0.07;
 
 const _: () = assert!(
     BLOCK_DATAGRAMS <= MAX_DATAGRAMS
@@ -170,12 +170,32 @@ fn get<T: Number + Bytes + Default>(
         return Ok(());
     }
     col.resize(len, T::default());
-    let packed = take(body, packed as usize)?;
-    let done = simple_decompress_into(packed, col).map_err(|_| corrupt("bad column"))?;
-    if !done.finished || done.n_processed != len {
-        return Err(corrupt("wrong column length"));
+    if unpack_column(take(body, packed as usize)?, col).ok() != Some(true) {
+        return Err(corrupt("bad column"));
     }
     Ok(())
+}
+
+/// Whether `packed` holds exactly the values for `col`.
+fn unpack_column<T: Number>(packed: &[u8], mut col: &mut [T]) -> pco::errors::PcoResult<bool> {
+    let (file, mut chunks) = FileDecompressor::new(packed)?;
+    while !col.is_empty() {
+        // A chunk starts with a type (1 byte), a length (3 bytes), and 4 bits each
+        // for the mode and the delta encoding. The writer uses mode 0 with delta
+        // 0 or 1. Some others take up to 256 MB before pco looks at the data.
+        if !matches!(chunks.get(4), Some(0x00 | 0x10)) {
+            return Ok(false);
+        }
+        let DecompressorItem::Chunk(mut chunk) = file.chunk_decompressor::<T, _>(chunks)? else {
+            return Ok(false);
+        };
+        let Some((values, rest)) = col.split_at_mut_checked(chunk.n()) else {
+            return Ok(false);
+        };
+        chunk.read(values)?;
+        (chunks, col) = (chunk.into_src(), rest);
+    }
+    Ok(chunks == [0]) // the end mark
 }
 
 fn take<'a>(body: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
@@ -281,7 +301,6 @@ type Weights = [[f32; MAX_ORDER]; 2];
 /// How the slots of a block belong together. Stored in the block.
 #[derive(Clone, Copy)]
 struct Layout {
-    dual: bool,
     lasers: usize,
     order: usize,
 }
@@ -302,8 +321,8 @@ struct Laser {
     seen: [f64; 3],
     /// The last two distances, newest first.
     ranges: [f64; 2],
-    /// The last reflectivity of its first and of its second echoes.
-    refl: [u8; 2],
+    /// The reflectivity of its last point.
+    refl: u8,
 }
 
 /// Predicts each slot from the slots before it, the same way in the encoder and
@@ -313,9 +332,8 @@ struct Predictor {
     order: usize,
     lasers: [Laser; MAX_LASERS],
     laser_count: usize,
-    dual: bool,
     slot: usize,
-    /// Of the current pulse: predicted, or, after a first echo, that echo's.
+    /// Predicted for the current slot.
     dir: [f64; 3],
     range: f64,
 }
@@ -391,10 +409,9 @@ impl Predictor {
                 dirs: [START; MAX_ORDER],
                 seen: START,
                 ranges: [0.0; 2],
-                refl: [0; 2],
+                refl: 0,
             }; MAX_LASERS],
             laser_count: model.layout.lasers,
-            dual: model.layout.dual,
             slot: 0,
             dir: START,
             range: 0.0,
@@ -402,27 +419,13 @@ impl Predictor {
     }
 
     #[inline]
-    fn is_second(&self) -> bool {
-        self.dual && self.slot & 1 == 1
-    }
-
-    #[inline]
     fn laser(&mut self) -> &mut Laser {
-        &mut self.lasers[(self.slot >> usize::from(self.dual)) % self.laser_count]
-    }
-
-    #[inline]
-    fn last_refl(&mut self) -> &mut u8 {
-        let echo = usize::from(self.is_second());
-        &mut self.laser().refl[echo]
+        &mut self.lasers[self.slot % self.laser_count]
     }
 
     /// Before each slot.
     #[inline]
     fn begin(&mut self) {
-        if self.is_second() {
-            return; // It lies where the first echo's slot left `dir` and `range`.
-        }
         let (w, order) = (self.weights, self.order);
         let l = self.laser();
         let mut dir = [0.0; 3];
@@ -438,8 +441,12 @@ impl Predictor {
             dir = l.seen;
         }
         let [r1, r2] = l.ranges;
-        // An edge is not a slope: limit what one step may add.
-        let range = (2.0 * r1 - r2).clamp(0.9 * r1, 1.1 * r1);
+        // An edge is not a slope.
+        let range = if (r1 - r2).abs() > EDGE * r1 {
+            r1
+        } else {
+            2.0 * r1 - r2
+        };
         (self.dir, self.range) = (dir, range);
     }
 
@@ -451,20 +458,16 @@ impl Predictor {
     /// After each slot: `p` is its point, or the origin.
     #[inline]
     fn end(&mut self, p: Xyz) {
-        let second = self.is_second();
-        if p != [0; 3] && !second {
-            let (dir, range) = direction(p);
-            (self.dir, self.range) = (dir, range);
-            let l = self.laser();
+        let mut dir = self.dir;
+        let l = self.laser();
+        if p != [0; 3] {
+            let range;
+            (dir, range) = direction(p);
             l.seen = dir;
             l.ranges = [range, l.ranges[0]];
         }
-        if !second {
-            let dir = self.dir;
-            let l = self.laser();
-            l.dirs.copy_within(..MAX_ORDER - 1, 1);
-            l.dirs[0] = dir;
-        }
+        l.dirs.copy_within(..MAX_ORDER - 1, 1);
+        l.dirs[0] = dir;
         self.slot += 1;
     }
 }
@@ -473,14 +476,13 @@ impl Predictor {
 fn fit(points: &[u8], layout: Layout) -> Weights {
     // Without enough points, go on in a straight line.
     const LINE: [f32; MAX_ORDER] = [2.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
-    let echoes = 1 + usize::from(layout.dual);
-    let step = layout.lasers * echoes;
+    let step = layout.lasers;
     let slots = points.len() / CART_HIGH_LEN;
     // `sums[g][i][j]`: products of the directions `i` and `j` steps back.
     let mut sums = [[[0.0f64; ORDER + 1]; ORDER + 1]; 2];
     let mut used = 0;
     // 7 has no factor in common with 4: the lasers take turns.
-    for slot in (ORDER * step..slots).step_by(7 * echoes) {
+    for slot in (ORDER * step..slots).step_by(7) {
         let mut dirs = [[0.0; 3]; ORDER + 1];
         // Near points are too coarse to give a direction.
         let all = dirs.iter_mut().enumerate().all(|(i, d)| {
@@ -574,8 +576,8 @@ struct Block {
     tags: Runs,
     /// `EMPTY`, `POINT` or `REFL_ONLY`.
     filled: Runs,
-    /// Residuals of points: first (or only) echoes, second echoes.
-    residuals: [[Vec<i32>; 3]; 2],
+    /// Of points: along the major axis, then the minor ones.
+    residuals: [Vec<i32>; 3],
     refl: Vec<u8>,
     /// Reflectivities of slots without a point.
     refl_only: Vec<u8>,
@@ -625,7 +627,7 @@ impl Block {
     fn clear_slots(&mut self) {
         self.tags.clear();
         self.filled.clear();
-        self.residuals.iter_mut().flatten().for_each(Vec::clear);
+        self.residuals.iter_mut().for_each(Vec::clear);
         self.refl.clear();
         self.refl_only.clear();
     }
@@ -727,16 +729,12 @@ impl Block {
 
     fn encode_points(&mut self, layout: Layout, out: &mut Vec<u8>) -> io::Result<()> {
         self.clear_slots();
-        let Layout {
-            dual,
-            lasers,
-            order,
-        } = layout;
+        let Layout { lasers, order } = layout;
         let model = Model {
             layout,
             weights: fit(&self.points, layout),
         };
-        out.extend_from_slice(&[u8::from(dual), lasers as u8, order as u8]);
+        out.extend_from_slice(&[lasers as u8, order as u8]);
         for w in model.weights.iter().flat_map(|w| &w[..order]) {
             out.extend_from_slice(&w.to_le_bytes());
         }
@@ -749,13 +747,10 @@ impl Block {
             if p != [0; 3] {
                 self.filled.push(POINT);
                 let r = pred.guess().residual(p);
-                for (col, v) in self.residuals[usize::from(pred.is_second())]
-                    .iter_mut()
-                    .zip(r)
-                {
+                for (col, v) in self.residuals.iter_mut().zip(r) {
                     col.push(v);
                 }
-                let last = pred.last_refl();
+                let last = &mut pred.laser().refl;
                 self.refl.push(refl.wrapping_sub(*last));
                 *last = refl;
             } else if refl != 0 {
@@ -768,7 +763,7 @@ impl Block {
         }
         self.tags.put(out)?;
         self.filled.put(out)?;
-        for col in self.residuals.iter().flatten() {
+        for col in &self.residuals {
             put(out, col, DeltaSpec::NoOp)?;
         }
         put(out, &self.refl, DeltaSpec::NoOp)?;
@@ -852,11 +847,6 @@ impl Block {
     }
 
     fn decode_points(&mut self, body: &mut &[u8], slots: usize) -> io::Result<()> {
-        let dual = match u8::read(body)? {
-            0 => false,
-            1 => true,
-            _ => return Err(corrupt("unknown return mode")),
-        };
         let (lasers, order) = (usize::from(u8::read(body)?), usize::from(u8::read(body)?));
         if !(1..=MAX_LASERS).contains(&lasers) || !(1..=MAX_ORDER).contains(&order) {
             return Err(corrupt("unknown prediction"));
@@ -868,33 +858,28 @@ impl Block {
         let [tags, filled] = &mut self.bytes;
         self.tags.get(body, slots, tags)?;
         self.filled.get(body, slots, filled)?;
-        let (mut counts, mut refl_only) = ([0usize; 2], 0);
-        for (slot, &f) in filled.iter().enumerate() {
+        let (mut points, mut refl_only) = (0, 0);
+        for &f in filled.iter() {
             match f {
                 EMPTY => {}
-                POINT => counts[usize::from(dual && slot & 1 == 1)] += 1,
+                POINT => points += 1,
                 REFL_ONLY => refl_only += 1,
                 _ => return Err(corrupt("unknown slot")),
             }
         }
-        for (cols, n) in self.residuals.iter_mut().zip(counts) {
-            for col in cols {
-                get(body, n, col)?;
-            }
+        for col in &mut self.residuals {
+            get(body, points, col)?;
         }
-        get(body, counts[0] + counts[1], &mut self.refl)?;
+        get(body, points, &mut self.refl)?;
         get(body, refl_only, &mut self.refl_only)?;
 
         let mut pred = Predictor::new(&Model {
-            layout: Layout {
-                dual,
-                lasers,
-                order,
-            },
+            layout: Layout { lasers, order },
             weights,
         });
         let mut refl_only = self.refl_only.iter();
-        let (mut at, mut refl_at) = ([0usize; 2], 0);
+        let [a, b, c] = &self.residuals;
+        let mut i = 0;
         self.points.reserve(slots * CART_HIGH_LEN);
         for (&tag, &filled) in tags.iter().zip(filled.iter()) {
             pred.begin();
@@ -902,15 +887,11 @@ impl Block {
             if filled == REFL_ONLY {
                 refl = refl_only.next().copied().unwrap_or(0);
             } else if filled == POINT {
-                let echo = usize::from(pred.is_second());
-                let [a, b, c] = &self.residuals[echo];
-                let i = at[echo];
-                at[echo] += 1;
                 p = pred.guess().point([a[i], b[i], c[i]]);
-                let last = pred.last_refl();
-                refl = last.wrapping_add(self.refl[refl_at]);
+                let last = &mut pred.laser().refl;
+                refl = last.wrapping_add(self.refl[i]);
                 *last = refl;
-                refl_at += 1;
+                i += 1;
             }
             pred.end(p);
             let mut slot = [0u8; CART_HIGH_LEN];
@@ -1001,7 +982,6 @@ impl<W: Write> CompressedWriter<W> {
             file_id,
             number: 0,
             layout: Layout {
-                dual: false,
                 lasers: LASERS,
                 order: ORDER,
             },
@@ -1009,14 +989,6 @@ impl<W: Write> CompressedWriter<W> {
             packed: Vec::new(),
             wrote: false,
         })
-    }
-
-    /// Pack points as pairs of echoes. Only for a dual-return stream; the default
-    /// is single return.
-    #[must_use]
-    pub fn dual_return(mut self) -> Self {
-        self.layout.dual = true;
-        self
     }
 
     /// Add one datagram: like
@@ -1328,14 +1300,7 @@ mod tests {
     type Sent = (u64, Option<RxStamp>, SocketAddrV4, Vec<u8>);
 
     fn pack(sent: &[Sent]) -> Vec<u8> {
-        pack_as(sent, false)
-    }
-
-    fn pack_as(sent: &[Sent], dual: bool) -> Vec<u8> {
         let mut w = CompressedWriter::with_id(Vec::new(), 7).unwrap();
-        if dual {
-            w = w.dual_return();
-        }
         for (ns, rx, src, data) in sent {
             w.write_udp_stamped(*ns, *rx, *src, DST, data).unwrap();
         }
@@ -1371,35 +1336,22 @@ mod tests {
         s
     }
 
-    /// `n` packets of four lasers turning in a room; with `dual`, a second echo
-    /// 0.7 m behind every other point, the same point, or nothing.
-    fn scan(n: usize, dual: bool) -> Vec<Sent> {
-        let echoes = 1 + usize::from(dual);
+    /// `n` packets of four lasers turning in a room.
+    fn scan(n: usize) -> Vec<Sent> {
         (0..n)
             .map(|i| {
                 let mut data = Vec::new();
-                for k in 0..96 / echoes {
-                    let pulse = i * 96 / echoes + k;
+                for k in 0..96 {
+                    let pulse = i * 96 + k;
                     let t = pulse as f64 * 1e-3;
                     let (az, el) = (3.0 * t, 0.3 * (pulse % 4) as f64 + 0.2 * (17.0 * t).sin());
-                    let at = |r: f64| {
-                        [
-                            r * el.cos() * az.cos(),
-                            r * el.cos() * az.sin(),
-                            r * el.sin(),
-                        ]
-                        .map(|c| c.round() as i32)
-                    };
                     let r = 4_000.0 + 1_000.0 * (5.0 * t).sin();
-                    let first = slot(at(r), (pulse / 50) as u8, 0);
-                    data.extend(&first);
-                    if dual {
-                        data.extend(match pulse % 4 {
-                            0 | 1 => slot(at(r + 700.0), 9, 16),
-                            2 => first,
-                            _ => vec![0; CART_HIGH_LEN],
-                        });
-                    }
+                    let p = [
+                        r * el.cos() * az.cos(),
+                        r * el.cos() * az.sin(),
+                        r * el.sin(),
+                    ];
+                    data.extend(slot(p.map(|c| c.round() as i32), (pulse / 50) as u8, 0));
                 }
                 let ts = i as u64 * 480_000;
                 let h = point_header(i as u16, ts, 96);
@@ -1513,7 +1465,6 @@ mod tests {
         }
         let mut w = CompressedWriter::with_id(Vec::new(), u64::MAX - 1).unwrap();
         w.layout = Layout {
-            dual: false,
             lasers: 3,
             order: 7,
         };
@@ -1528,13 +1479,12 @@ mod tests {
         (sent, w.finish().unwrap())
     }
 
-    fn golden() -> [(&'static str, Vec<Sent>, Vec<u8>); 4] {
+    fn golden() -> [(&'static str, Vec<Sent>, Vec<u8>); 3] {
         let (start, hard) = (start_of_capture(), hard_cases());
         let (some, file) = features();
         [
             ("tests/data/start.m36z", pack(&start), start),
-            ("tests/data/hard-single.m36z", pack(&hard), hard.clone()),
-            ("tests/data/hard-dual.m36z", pack_as(&hard, true), hard),
+            ("tests/data/hard.m36z", pack(&hard), hard),
             ("tests/data/features.m36z", file, some),
         ]
         .map(|(path, file, sent)| (path, sent, file))
@@ -1561,17 +1511,37 @@ mod tests {
     }
 
     #[test]
-    fn single_and_dual_return_come_back_and_the_right_choice_is_smaller() {
-        for dual in [false, true] {
-            let sent = scan(600, dual);
-            let (right, wrong) = (pack_as(&sent, dual), pack_as(&sent, !dual));
-            assert!(unpack(&right) == sent);
-            assert!(unpack(&wrong) == sent);
-            assert!(right.len() < wrong.len(), "dual {dual}");
-            // Smooth surfaces: far below the 14 bytes of a slot.
-            let per_slot = right.len() as f64 / (600.0 * 96.0);
-            assert!(per_slot < 1.5, "dual {dual}: {per_slot} bytes per slot");
-        }
+    fn smooth_surfaces_take_a_tenth_of_the_space() {
+        let sent = scan(600);
+        let file = pack(&sent);
+        assert!(unpack(&file) == sent);
+        let per_slot = file.len() as f64 / (600.0 * 96.0);
+        assert!(per_slot < 1.4, "{per_slot} of 14 bytes per slot");
+    }
+
+    /// Values of more than one pco chunk, and the modes that the writer does not
+    /// use, for which pco may take much memory.
+    #[test]
+    fn a_column_is_read_only_in_the_modes_the_format_allows() {
+        let col: Vec<u32> = (0..600_000).map(|i| i % 1_009 * 1_000_003).collect();
+        let (mut out, mut got) = (Vec::new(), Vec::<u32>::new());
+        put(&mut out, &col, DeltaSpec::NoOp).unwrap();
+        get(&mut &out[..], col.len(), &mut got).unwrap();
+        assert!(got == col);
+        assert!(get(&mut &out[..], col.len() - 1, &mut got).is_err());
+        assert!(get(&mut &out[..], col.len() + 1, &mut got).is_err());
+
+        use pco::ModeSpec::{Classic, TryDict};
+        let read = |mode, delta| {
+            let config = ChunkConfig::default()
+                .with_mode_spec(mode)
+                .with_delta_spec(delta);
+            let packed = simple_compress(&col, &config).unwrap();
+            unpack_column(&packed, &mut vec![0u32; col.len()]).unwrap()
+        };
+        assert!(read(Classic, DeltaSpec::TryConsecutive(1)));
+        assert!(!read(Classic, DeltaSpec::TryLookback));
+        assert!(!read(TryDict, DeltaSpec::NoOp));
     }
 
     #[test]
@@ -1579,7 +1549,7 @@ mod tests {
         let hw = |ns| Some(RxStamp::hardware(ns));
         let other = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 7), 1);
         let extreme = [i32::MIN, i32::MAX, -1, 0, 1].map(|v| slot([v, i32::MIN, v], 255, 255));
-        let mut short = scan(1, false).remove(0).3;
+        let mut short = scan(1).remove(0).3;
         short.truncate(500);
         let mut sent: Vec<Sent> = vec![
             (5, None, SRC, vec![]),
@@ -1620,7 +1590,7 @@ mod tests {
     #[test]
     fn damage_costs_only_the_blocks_it_is_in_and_is_reported() {
         const B: usize = BLOCK_DATAGRAMS;
-        let sent = scan(4 * B, false);
+        let sent = scan(4 * B);
         let file = pack(&sent);
         let at = blocks(&file);
         assert_eq!(at.len(), 4);
@@ -1675,7 +1645,7 @@ mod tests {
 
     #[test]
     fn a_damaged_file_header_does_not_matter_but_a_newer_version_does() {
-        let sent = scan(300, false);
+        let sent = scan(300);
         let file = pack(&sent);
         for i in 0..FILE_HEADER {
             let mut bad = file.clone();
@@ -1698,7 +1668,7 @@ mod tests {
     #[test]
     fn blocks_that_do_not_belong_are_not_replayed() {
         const B: usize = BLOCK_DATAGRAMS;
-        let sent = scan(3 * B, false);
+        let sent = scan(3 * B);
         let file = pack(&sent);
         let at = blocks(&file);
         let block = |i: usize| &file[at[i]..at.get(i + 1).copied().unwrap_or(file.len())];
@@ -1734,7 +1704,7 @@ mod tests {
     /// Headers that each claim the rest of the file cost no more than a limit.
     #[test]
     fn a_file_made_to_waste_time_is_given_up() {
-        let sent = scan(1, false);
+        let sent = scan(1);
         let mut file = pack(&sent);
         let mut h = file[FILE_HEADER..FILE_HEADER + BLOCK_HEADER].to_vec();
         h[20..24].copy_from_slice(&(MAX_BODY as u32).to_le_bytes());
@@ -1767,16 +1737,12 @@ mod tests {
             (-3, i32::MAX, 0)
         );
         let mut digest = CRC.digest();
-        for (dual, lasers, order) in [(false, 4, 4), (true, 3, 7)] {
+        for (lasers, order) in [(4, 4), (3, 7)] {
             let mut points = Vec::new();
             for (.., data) in hard_cases() {
                 points.extend_from_slice(point_slots(&data).unwrap_or_default());
             }
-            let layout = Layout {
-                dual,
-                lasers,
-                order,
-            };
+            let layout = Layout { lasers, order };
             // Weights beyond the order must not count.
             let weights = [
                 [1.7, -0.6, -0.3, 0.2, 0.05, -0.03, -0.02, 9.0],
@@ -1793,12 +1759,12 @@ mod tests {
                 pred.end(xyz(slot));
             }
         }
-        assert_eq!(digest.finalize(), 0x534b_a217);
+        assert_eq!(digest.finalize(), 0xaef4_1954);
     }
 
     #[test]
     fn unknown_blocks_are_passed_over_and_lost_records_counted() {
-        let sent = scan(10, false);
+        let sent = scan(10);
         let mut w = CompressedWriter::new(Vec::new()).unwrap();
         w.records_lost(3);
         for (ns, rx, src, data) in &sent {
@@ -1825,7 +1791,7 @@ mod tests {
     /// reflectivity 60. Half of them should not cost what points cost.
     #[test]
     fn slots_outside_the_field_of_view_cost_little() {
-        let all = scan(600, false);
+        let all = scan(600);
         let mut half = all.clone();
         for s in &mut half {
             for slot in s.3[HEADER_LEN..].as_chunks_mut::<CART_HIGH_LEN>().0 {
@@ -1851,7 +1817,6 @@ mod tests {
         for weight in [2.0, 0.1, f32::NAN, f32::INFINITY] {
             let mut pred = Predictor::new(&Model {
                 layout: Layout {
-                    dual: false,
                     lasers: LASERS,
                     order: ORDER,
                 },
@@ -1918,11 +1883,10 @@ mod tests {
         #[test]
         fn a_forged_block_does_not_panic(
             changes in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..4),
-            dual in any::<bool>(),
         ) {
-            let mut sent = scan(3, dual);
+            let mut sent = scan(3);
             sent.push((1, None, SRC, imu_packet(1, 1, 1.0)));
-            let mut file = pack_as(&sent, dual);
+            let mut file = pack(&sent);
             const BODY: usize = FILE_HEADER + BLOCK_HEADER;
             let len = file.len() - BODY;
             for (i, b) in changes {

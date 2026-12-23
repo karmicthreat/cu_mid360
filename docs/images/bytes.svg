@@ -1,31 +1,31 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 366" width="860" height="366" role="img" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
-<title>Where the compressed bytes go</title><desc>largest coordinate (range) 40 percent; second coordinate 12 percent; third coordinate 10 percent; reflectivity 25 percent; tags, and what a slot holds 6 percent; IMU and other packets 2 percent; packet headers and times 2 percent; block and column headers 2 percent</desc>
+<title>Where the compressed bytes go</title><desc>largest coordinate (range) 40 percent; second coordinate 12 percent; third coordinate 10 percent; reflectivity 26 percent; tags, and what a slot holds 7 percent; IMU and other packets 2 percent; packet headers and times 2 percent; block and column headers 2 percent</desc>
 <rect width="860" height="366" rx="8" fill="#ffffff"/>
 <text x="24.0" y="30.0" font-size="16" fill="#191919" text-anchor="start" font-weight="600">Where the compressed bytes go</text>
-<text x="24.0" y="50.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">Same recording, percent of 2.76 MB</text>
+<text x="24.0" y="50.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">Same recording, percent of 2.72 MB</text>
 <text x="262.0" y="89.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">largest coordinate (range)</text>
 <path d="M272 74h476.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-476.0z" fill="#257de0"/>
 <text x="760.0" y="89.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">40 %</text>
 <text x="262.0" y="123.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">second coordinate</text>
-<path d="M272 108h137.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-137.0z" fill="#257de0"/>
-<text x="421.0" y="123.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">12 %</text>
+<path d="M272 108h142.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-142.0z" fill="#257de0"/>
+<text x="426.0" y="123.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">12 %</text>
 <text x="262.0" y="157.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">third coordinate</text>
-<path d="M272 142h117.7a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-117.7z" fill="#257de0"/>
-<text x="401.7" y="157.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">10 %</text>
+<path d="M272 142h122.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-122.0z" fill="#257de0"/>
+<text x="406.0" y="157.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">10 %</text>
 <text x="262.0" y="191.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">reflectivity</text>
-<path d="M272 176h296.8a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-296.8z" fill="#257de0"/>
-<text x="580.8" y="191.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">25 %</text>
+<path d="M272 176h307.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-307.6z" fill="#257de0"/>
+<text x="591.6" y="191.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">26 %</text>
 <text x="262.0" y="225.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">tags, and what a slot holds</text>
-<path d="M272 210h73.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-73.2z" fill="#257de0"/>
-<text x="357.2" y="225.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">6 %</text>
+<path d="M272 210h76.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-76.0z" fill="#257de0"/>
+<text x="360.0" y="225.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">7 %</text>
 <text x="262.0" y="259.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">IMU and other packets</text>
-<path d="M272 244h25.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-25.2z" fill="#257de0"/>
-<text x="309.2" y="259.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
+<path d="M272 244h26.2a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-26.2z" fill="#257de0"/>
+<text x="310.2" y="259.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
 <text x="262.0" y="293.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">packet headers and times</text>
-<path d="M272 278h15.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-15.9z" fill="#257de0"/>
-<text x="299.9" y="293.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
+<path d="M272 278h16.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-16.6z" fill="#257de0"/>
+<text x="300.6" y="293.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
 <text x="262.0" y="327.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">block and column headers</text>
-<path d="M272 312h15.7a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-15.7z" fill="#257de0"/>
-<text x="299.7" y="327.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
+<path d="M272 312h16.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-16.4z" fill="#257de0"/>
+<text x="300.4" y="327.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2 %</text>
 <line x1="272.0" y1="68.0" x2="272.0" y2="338.0" stroke="#9c9c9c" stroke-width="1" />
 </svg>

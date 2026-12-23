@@ -55,7 +55,9 @@ each. A column without values takes no bytes. Else it starts with a `u32`:
 - `FFFFFFFF`: all values are equal; the value follows.
 - Any other number: the length of the standalone [pco](https://github.com/pcodec/pcodec)
   file that follows, which holds the values with the type of the column. The pco format
-  version is at most 4.1; a newer one needs a new version of this format.
+  version is at most 4.1; a newer one needs a new version of this format. Of pco's modes, only
+  Classic is allowed, and of its delta encodings only NoOp and Consecutive: others can make a
+  reader take much memory. A reader can tell from byte 4 of each chunk, which is `00` or `10`.
 
 A writer may use pco also where all values are equal.
 
@@ -95,34 +97,31 @@ Nothing follows. The points and the other payloads of a block are at most 8 MiB 
 The slots (14 bytes: x, y, z `i32` in mm, reflectivity, tag) of all point packets of the
 block, one after the other:
 
-1. `u8` dual: 0 or 1. With 1, slots 2k and 2k + 1 are two echoes of pulse k. With 0, every
-   slot is a pulse.
-2. `u8` lasers (1 to 8), `u8` order (1 to 8).
-3. Weights: `f32` × order for x and y, then `f32` × order for z.
-4. Runs: tags.
-5. Runs: what each slot holds. 0: nothing else. 1: a point. 2: only a reflectivity, with x, y
+1. `u8` lasers (1 to 8), `u8` order (1 to 8).
+2. Weights: `f32` × order for x and y, then `f32` × order for z.
+3. Runs: tags.
+4. Runs: what each slot holds. 0: nothing but its tag. 1: a point. 2: only a reflectivity, with x, y
    and z 0. A reader does not check that a point is not (0, 0, 0): it then counts as no point in
    the prediction.
-6. `i32` residuals of points: major, minor 1, minor 2 of single or first echoes; then the
-   same three of second echoes.
-7. `u8` × slots of kind 1: reflectivity − that of the last slot of kind 1 of the same laser and
-   echo (at first 0), wrapping.
-8. `u8` × slots of kind 2: reflectivity.
+5. `i32` residuals of points: major, then minor 1, then minor 2.
+6. `u8` × slots of kind 1: reflectivity − that of the last slot of kind 1 of the same laser
+   (at first 0), wrapping.
+7. `u8` × slots of kind 2: reflectivity.
 
 ### Prediction
 
-Pulses are numbered from 0 through all point packets of the block. Pulse k belongs to laser
+Slots are numbered from 0 through all point packets of the block. Slot k belongs to laser
 k mod `lasers`. A laser remembers its last `order` directions, the
 direction of its last point (all (1, 0, 0) at first), and its last two ranges r₁ (the newer) and r₂
 (0 at first). All arithmetic is IEEE 754 `f64`, rounded to nearest, in the order written, sums
 from left to right starting at 0, and without fused multiply-add.
 
-For each pulse:
+For each slot:
 
 1. d = Σ weightᵢ × directionᵢ per axis, newest direction first.
 2. If dx·dx + dy·dy + dz·dz is not within 0.81 to 1.21, or is NaN, d is the direction of the
    laser's last point.
-3. r = 2 r₁ − r₂, limited to 0.9 r₁ … 1.1 r₁.
+3. r = r₁ if |r₁ − r₂| > 0.07 × r₁ (0.07 as `f64`), an edge. Else r = 2 × r₁ − r₂.
 4. The major axis is the one with the largest |d|; of equal ones x before y before z. The minor
    axes are the other two, in the order x, y, z.
 5. major = near(r × d_major) + residual. minor = near((d_minor ÷ d_major) × major) + residual,
@@ -132,7 +131,3 @@ For each pulse:
 6. If the slot holds a point p: range √(x·x + y·y + z·z), direction p ÷ range. Both become the
    laser's newest. Else d, after step 2, becomes its newest direction, and the ranges and the last
    point stay.
-
-A second echo is predicted with steps 4 and 5 from the direction and range of the first echo,
-or, if that has no point, from d and r. It changes no direction or range
-for later pulses.

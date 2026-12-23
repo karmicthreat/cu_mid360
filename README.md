@@ -302,8 +302,8 @@ each packet; its layout may still change, so do not rely on it in other programs
 #### Compressed recordings
 
 With the `compress` feature and `record_compress: true`, the recording takes about a
-sixth of the space of a pcap, and nothing is lost: a replay gives the same bytes,
-addresses and receive timestamps. `replay_pcap` reads both kinds of file.
+sixth of the space of a pcap, and nothing is lost: a replay gives the same payload
+bytes, addresses and receive timestamps. `replay_pcap` reads both kinds of file.
 
 ```ron
 config: { "record_pcap": "points.m36z", "record_compress": true },
@@ -312,7 +312,7 @@ config: { "record_pcap": "points.m36z", "record_compress": true },
 | 6.2 s of a real Mid-360, points and IMU | Size | Per hour |
 |---|---|---|
 | pcap | 18.6 MB | 10.9 GB |
-| compressed | 2.8 MB | 1.6 GB |
+| compressed | 2.7 MB | 1.6 GB |
 
 - The thread that writes the file does the work, about 1 % of one core of an Apple
   laptop. The capture thread and the Copper loop only copy the packet, as for a pcap.
