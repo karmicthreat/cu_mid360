@@ -25,11 +25,16 @@ proptest! {
     /// `host_now` pass-through — is non-decreasing.
     #[test]
     fn mapped_time_never_decreases(
-        synced_passthrough in any::<bool>(),
+        synced in prop_oneof![
+            Just(SyncedMode::Passthrough),
+            Just(SyncedMode::MinOffset),
+            Just(SyncedMode::WallClock),
+        ],
+        wall in proptest::option::of(any::<i64>()),
         packets in proptest::collection::vec(packet(), 1..200),
     ) {
-        let synced = if synced_passthrough { SyncedMode::Passthrough } else { SyncedMode::MinOffset };
         let mut c = DeviceClock::with_modes(synced, UnsyncedMode::MinOffset, MinOffsetFilter::default());
+        c.set_wall_offset(wall);
         let mut last = 0u64;
         for (dev, host, rx, is_synced) in packets {
             let out = c.map_with_rx(dev, host, rx, is_synced);

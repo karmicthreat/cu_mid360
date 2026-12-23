@@ -29,7 +29,7 @@ use crate::ingest::{CaptureCounts, RxStampKind};
 use crate::lidar::{MAX_POINTS, to_point_cloud};
 use crate::protocol::{CartesianHighPoint, SeqEvent};
 use crate::stats::Mid360StreamStats;
-use crate::timebase::saturate_u32;
+use crate::timebase::{TimeSource, saturate_u32};
 use crate::tracker::BatchPayload;
 
 pub use crate::capture::{IMU_BATCH_CAPACITY, POINT_BATCH_PACKETS};
@@ -86,6 +86,19 @@ impl BatchCounts {
     }
 }
 
+/// How the times of a batch were made, as of its newest entry.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize, Encode, Decode,
+)]
+pub struct BatchClock {
+    /// With `clock_synced: wall_clock`, [`TimeSource::WallClock`] while the
+    /// lidar follows the wall clock, else [`TimeSource::Estimate`].
+    pub source: TimeSource,
+    /// `wall_clock` only: how much later the wall clock puts the lidar's stamps
+    /// than the estimate does, ns. A small negative value is the smallest delay.
+    pub wall_difference_ns: Option<i64>,
+}
+
 /// One IMU sample of a [`Mid360ImuBatch`].
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize, Encode, Decode)]
 pub struct Mid360ImuSample {
@@ -121,6 +134,8 @@ pub struct Mid360ImuBatch {
     samples: CuArrayVec<Mid360ImuSample, IMU_BATCH_CAPACITY>,
     /// Backlog, losses and refusals around this batch.
     pub counts: BatchCounts,
+    /// How the times were made (the last batch's, when this one is empty).
+    pub clock: BatchClock,
 }
 
 impl Mid360ImuBatch {
@@ -197,6 +212,8 @@ pub struct Mid360PointBatch {
     points: CuArrayVec<Mid360Point, POINT_BATCH_POINTS>,
     /// Backlog, losses and refusals around this batch.
     pub counts: BatchCounts,
+    /// How the times were made (the last batch's, when this one is empty).
+    pub clock: BatchClock,
 }
 
 impl Mid360PointBatch {
@@ -328,6 +345,9 @@ impl BatchPayload for Mid360ImuBatch {
     fn counts_mut(&mut self) -> &mut BatchCounts {
         &mut self.counts
     }
+    fn set_clock(&mut self, clock: BatchClock) {
+        self.clock = clock;
+    }
     fn is_empty(&self) -> bool {
         Self::is_empty(self)
     }
@@ -349,6 +369,9 @@ impl BatchPayload for Mid360PointBatch {
     }
     fn counts_mut(&mut self) -> &mut BatchCounts {
         &mut self.counts
+    }
+    fn set_clock(&mut self, clock: BatchClock) {
+        self.clock = clock;
     }
     fn is_empty(&self) -> bool {
         Self::is_empty(self)

@@ -16,6 +16,11 @@
 //!     it is. While it cannot be (see [`DeviceClock::passthrough_refused`]), the
 //!     packet is mapped as with `min_offset`: a Mid-360 reports PTP sync about a
 //!     second before its clock jumps from time since boot to the master's time.
+//!   * `wall_clock` — the device stamp is this computer's wall clock (a PTP
+//!     service here serves it to the lidar). It is moved by the difference
+//!     between the wall clock and the host clock, read together, so no delay
+//!     enters. The estimate of `min_offset` checks it, and is used instead while
+//!     the two do not agree.
 //!   * `host_now` — ignore the device stamp and use host time (the plain IMU
 //!     task's default; in a batch, every packet gets the cycle's time).
 //! * **Unsynced** packets ([`UnsyncedMode`]):
@@ -39,7 +44,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use crate::ingest::{RxStamp, RxStampKind};
-use crate::offset::{CLOCK_STEP_NS, SharedOffsets};
+use crate::offset::{CLOCK_STEP_NS, Evidence, SharedOffsets, WallCheck};
 
 /// How a **synced** (PTP/GPS) packet's device stamp is mapped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -56,6 +61,9 @@ pub enum SyncedMode {
     MinOffset,
     /// Use the device stamp as copper time directly (still clamped monotonic).
     Passthrough,
+    /// The device stamp is this computer's wall clock, served to the lidar over
+    /// PTP: device stamp plus host − wall time, checked against the estimate.
+    WallClock,
     /// Ignore the device stamp: host time at processing, like an unsynced
     /// packet in `host_now` mode (the plain IMU task's default).
     HostNow,
@@ -74,6 +82,56 @@ pub enum UnsyncedMode {
     HostNow,
     /// Device stamp plus the lidar's estimated host − device offset.
     MinOffset,
+}
+
+/// How a packet's host time was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(
+    feature = "copper",
+    derive(
+        serde::Serialize,
+        serde::Deserialize,
+        cu29::bincode::Encode,
+        cu29::bincode::Decode
+    )
+)]
+pub enum TimeSource {
+    /// The host clock at processing.
+    #[default]
+    HostNow,
+    /// The lidar's stamp plus the offset estimated from arrivals.
+    Estimate,
+    /// The lidar's stamp as it is (`passthrough`).
+    Device,
+    /// The lidar's stamp plus host − wall time (`wall_clock`).
+    WallClock,
+}
+
+/// Default largest difference between the wall clock and the estimate at which
+/// `wall_clock` uses the wall clock: 1 ms.
+pub const DEFAULT_WALL_CLOCK_LIMIT_NS: u64 = 1_000_000;
+
+/// For [`DeviceClock::set_wall_offset`], with the two clocks' readings in ns:
+/// host − wall time, ns, from the tightest of a few pairs of readings: wrong by
+/// at most half the time the pair took.
+#[must_use]
+pub fn host_minus_wall(host: impl Fn() -> u64, wall: impl Fn() -> u64) -> i64 {
+    const TRIES: usize = 10;
+    const TIGHT_NS: u64 = 1_000;
+    let mut best = (u64::MAX, 0);
+    for _ in 0..TRIES {
+        let before = host();
+        let wall = wall();
+        let width = host().saturating_sub(before);
+        if width < best.0 {
+            let middle = i128::from(before) + i128::from(width / 2);
+            best = (width, saturate_i64(middle - i128::from(wall)));
+        }
+        if width <= TIGHT_NS {
+            break;
+        }
+    }
+    best.1
 }
 
 /// Default [`MinOffsetFilter`] window: 2 s.
@@ -388,6 +446,16 @@ pub struct DeviceClock {
     /// the health/observability layer; the task rate-limits any warning.
     backward_glitches: u64,
     passthrough_refused: u64,
+    /// The packets come from a stream that can wait in the lidar.
+    can_wait: bool,
+    /// Host − wall time of this cycle, ns; `None` when there is no wall clock to
+    /// speak of (a replay).
+    wall_offset: Option<i64>,
+    wall_limit_ns: i64,
+    wall_check: Option<WallCheck>,
+    source: TimeSource,
+    /// The latest packet mapped was synced.
+    last_synced: bool,
 }
 
 impl Default for DeviceClock {
@@ -429,16 +497,59 @@ impl DeviceClock {
             max_device: [None; 2],
             backward_glitches: 0,
             passthrough_refused: 0,
+            can_wait: true,
+            wall_offset: None,
+            wall_limit_ns: saturate_i64(i128::from(DEFAULT_WALL_CLOCK_LIMIT_NS)),
+            wall_check: None,
+            source: TimeSource::HostNow,
+            last_synced: false,
         }
     }
 
-    /// The address the next packets come from: which lidar's offset they use.
+    /// Set the largest difference between the wall clock and the estimate at
+    /// which `wall_clock` uses the wall clock.
+    #[must_use]
+    pub fn with_wall_limit(mut self, limit_ns: u64) -> Self {
+        self.wall_limit_ns = saturate_i64(i128::from(limit_ns));
+        self
+    }
+
+    /// Whether [`set_wall_offset`](Self::set_wall_offset) is of use.
+    pub(crate) fn uses_wall_clock(&self) -> bool {
+        self.synced_mode == SyncedMode::WallClock
+    }
+
+    /// For `wall_clock`: host − wall time now, ns. Set it every cycle, before the
+    /// cycle's packets; without it the estimate is used.
+    pub fn set_wall_offset(&mut self, host_minus_wall_ns: Option<i64>) {
+        self.wall_offset = host_minus_wall_ns;
+    }
+
+    /// How the latest packet's time was made.
+    #[must_use]
+    pub fn time_source(&self) -> TimeSource {
+        self.source
+    }
+
+    /// `wall_clock`: how much later the wall clock puts the packets than the
+    /// estimate does, ns. A small negative value is the smallest delay. `None`
+    /// for a lidar that is not synced.
+    #[must_use]
+    pub fn wall_difference_ns(&self) -> Option<i64> {
+        self.wall_check
+            .filter(|_| self.last_synced)
+            .map(|c| c.difference_ns)
+    }
+
+    /// The address the next packets come from: which lidar's offset they use;
+    /// and whether their stream can wait in the lidar (points).
     #[cfg_attr(
         not(feature = "copper"),
         allow(dead_code, reason = "used by the Copper tasks")
     )]
-    pub(crate) fn set_lidar(&mut self, lidar: IpAddr) {
+    pub(crate) fn set_lidar(&mut self, lidar: IpAddr, can_wait: bool) {
         self.lidar = lidar;
+        self.can_wait = can_wait;
     }
 
     /// Map one packet's `device_ns` to host time, ns, given the host clock now
@@ -458,6 +569,9 @@ impl DeviceClock {
     /// * **`min_offset`**: returns `device_ns + offset`, clamped.
     /// * **Synced, `passthrough`**: returns `device_ns`, clamped; or as
     ///   `min_offset` while the lidar's time cannot be copper's.
+    /// * **Synced, `wall_clock`**: returns `device_ns` plus host − wall time
+    ///   ([`set_wall_offset`](Self::set_wall_offset)), clamped; or as `min_offset`
+    ///   while the two do not agree, and for 1 s after.
     ///
     /// "Clamped" = never below the previous mapped value; a step back of the
     /// device stamp itself is counted
@@ -487,6 +601,7 @@ impl DeviceClock {
         is_synced: bool,
     ) -> u64 {
         self.observe(device_ns, host_now, rx);
+        self.check_wall(host_now);
         self.map_observed(device_ns, host_now, is_synced)
     }
 
@@ -508,19 +623,39 @@ impl DeviceClock {
             .last_device
             .is_some_and(|last| last.saturating_sub(device_ns) > CLOCK_STEP_NS);
         self.last_device = Some(device_ns);
-        self.offset = Some(
-            self.offsets
-                .update(self.lidar, device_ns, arrival, host_now, went_back),
-        );
+        self.offset = Some(self.offsets.update(
+            self.lidar,
+            Evidence {
+                device_ns,
+                arrival,
+                host_now,
+                went_back,
+                can_wait: self.can_wait,
+            },
+        ));
+    }
+
+    /// Once the packets of a cycle are observed: may `wall_clock` use the wall
+    /// clock for them?
+    pub(crate) fn check_wall(&mut self, host_now: u64) {
+        self.wall_check = match self.wall_offset {
+            Some(offset) if self.uses_wall_clock() => {
+                self.offsets
+                    .check_wall(self.lidar, offset, self.wall_limit_ns, host_now)
+            }
+            _ => None,
+        };
     }
 
     /// Map one packet with what has been [`observe`](Self::observe)d so far,
     /// clamped monotonic.
     pub(crate) fn map_observed(&mut self, device_ns: u64, host_now: u64, is_synced: bool) -> u64 {
+        self.last_synced = is_synced;
         let passthrough = is_synced && self.synced_mode == SyncedMode::Passthrough;
         if is_synced && self.synced_mode == SyncedMode::HostNow
             || !is_synced && self.unsynced_mode == UnsyncedMode::HostNow
         {
+            self.source = TimeSource::HostNow;
             return host_now;
         }
         let refused = passthrough
@@ -528,11 +663,17 @@ impl DeviceClock {
                 .offset
                 .is_some_and(|o| !PASSTHROUGH_OFFSET_NS.contains(&o));
         self.passthrough_refused += u64::from(refused);
-        let offset = if passthrough && !refused {
-            0
+        let wall = self
+            .wall_offset
+            .filter(|_| is_synced && self.wall_check.is_some_and(|c| c.agrees));
+        let (source, offset) = if passthrough && !refused {
+            (TimeSource::Device, 0)
+        } else if let Some(offset) = wall {
+            (TimeSource::WallClock, offset)
         } else {
-            self.offset.unwrap_or(0)
+            (TimeSource::Estimate, self.offset.unwrap_or(0))
         };
+        self.source = source;
         let mapped_ns =
             (i128::from(device_ns) + i128::from(offset)).clamp(0, i128::from(u64::MAX)) as u64;
         // A packet from the other side of a clock step in the same batch can land
@@ -583,6 +724,66 @@ mod tests {
         assert_eq!(c.map(999_999, t(1_000), false), t(1_000));
         assert_eq!(c.map(0, t(2_000), false), t(2_000));
         assert_eq!(c.backward_glitches(), 0);
+    }
+
+    /// `wall_clock` through what can happen to the lidar and to the wall clock.
+    /// Packets are 5 ms apart and take 0.2 ms.
+    fn wall_clock_run(set_ns: i64) -> Vec<(u64, TimeSource, i64)> {
+        const MS: u64 = 1_000_000;
+        const WALL_AHEAD: i64 = 1_800_000_000_000_000_000;
+        let mut c = DeviceClock::with_modes(
+            SyncedMode::WallClock,
+            UnsyncedMode::MinOffset,
+            MinOffsetFilter::default(),
+        );
+        c.set_lidar(IpAddr::from([192, 168, 1, 3]), false);
+        (0..3_200)
+            .map(|n| {
+                let at_ms = n * 5;
+                let taken = (100_000 + at_ms) * MS;
+                let set = |from_ms| if at_ms >= from_ms { set_ns } else { 0 };
+                let on_ptp = (taken as i64 + WALL_AHEAD + set(12_000)) as u64;
+                let (device, synced) = match at_ms {
+                    // It starts again at 3 s, says that it is synced at 5 s, and
+                    // its clock jumps at 6 s.
+                    3_000..6_000 => ((at_ms - 2_990) * MS, at_ms >= 5_000),
+                    _ => (on_ptp, true),
+                };
+                // The wall clock is set at 10 s; the lidar follows at 12 s.
+                c.set_wall_offset(Some(-WALL_AHEAD - set(10_000)));
+                let host = taken + MS / 5;
+                let mapped = c.map_with_rx(device, host, None, synced);
+                (at_ms, c.time_source(), mapped as i64 - taken as i64)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_lidar_restart_and_a_set_wall_clock_fall_back_and_return() {
+        for set_ns in [
+            50_000_000,
+            -50_000_000,
+            3_600_000_000_000,
+            -3_600_000_000_000,
+        ] {
+            for (at_ms, source, error_ns) in wall_clock_run(set_ns) {
+                let what = format!("{set_ns} at {at_ms} ms: {source:?}, {error_ns} ns");
+                match at_ms {
+                    1_000..3_000 | 7_000..10_000 | 15_500.. => {
+                        assert_eq!((source, error_ns), (TimeSource::WallClock, 0), "{what}");
+                    }
+                    3_000..7_000 | 10_000..13_000 | 0..1_000 => {
+                        assert_eq!(source, TimeSource::Estimate, "{what}");
+                    }
+                    _ => {}
+                }
+                // A step back of the lidar's clock by less than 100 ms takes up
+                // to 0.4 s to be seen.
+                if !(set_ns == -50_000_000 && (12_000..12_410).contains(&at_ms)) {
+                    assert!((0..=250_000).contains(&error_ns), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

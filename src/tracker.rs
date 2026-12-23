@@ -15,13 +15,15 @@
 
 use cu29::prelude::*;
 
-use crate::batch::BatchCounts;
+use crate::batch::{BatchClock, BatchCounts};
 use crate::ingest::{CaptureCounts, Datagram, PacketSource};
-use crate::protocol::{Header, SeqEvent, classify_seq};
+use crate::protocol::{DataType, Header, SeqEvent, classify_seq};
 use crate::ratelimit::RateLimiter;
 use crate::source::log_events;
 use crate::stats::{BREACH_SLOW_LOOP, Mid360StreamStats, StreamStatsAccumulator};
-use crate::timebase::{DeviceClock, RxHost, RxTimebase, WallWatch, wall_now_ns};
+use crate::timebase::{
+    DeviceClock, RxHost, RxTimebase, TimeSource, WallWatch, host_minus_wall, wall_now_ns,
+};
 
 /// An accumulator plus the rate limiter for its breach warning.
 #[derive(Debug)]
@@ -54,6 +56,8 @@ pub struct StreamTracker {
     clock_rl: RateLimiter,
     last_refused: u64,
     refused_rl: RateLimiter,
+    last_source: TimeSource,
+    wall_rl: RateLimiter,
     /// The source's cumulative counts at the previous poll.
     capture_last: CaptureCounts,
     capture_loss_rl: RateLimiter,
@@ -107,6 +111,8 @@ impl StreamTracker {
             clock_rl: RateLimiter::warn_default(),
             last_refused: 0,
             refused_rl: RateLimiter::warn_default(),
+            last_source: TimeSource::HostNow,
+            wall_rl: RateLimiter::warn_default(),
             capture_last: CaptureCounts::default(),
             capture_loss_rl: RateLimiter::warn_default(),
             capture_reject_rl: RateLimiter::warn_default(),
@@ -400,7 +406,9 @@ impl StreamTracker {
     ) -> CuTime {
         let synced = h.time_type.is_synced();
         let rx = self.rx_host(now, wall_ns, dg);
-        self.clock.set_lidar(dg.src.ip());
+        self.read_wall(ctx);
+        self.clock
+            .set_lidar(dg.src.ip(), h.data_type != DataType::Imu);
         let t = CuTime::from_nanos(
             self.clock
                 .map_rx(h.timestamp_ns, now.as_nanos(), rx, synced),
@@ -420,7 +428,8 @@ impl StreamTracker {
         dg: &Datagram<'_>,
     ) {
         let rx = self.rx_host(now, wall_ns, dg);
-        self.clock.set_lidar(dg.src.ip());
+        self.clock
+            .set_lidar(dg.src.ip(), h.data_type != DataType::Imu);
         self.clock.observe(h.timestamp_ns, now.as_nanos(), rx);
     }
 
@@ -428,11 +437,28 @@ impl StreamTracker {
     /// whole batch told the clock, so each is its device stamp plus one
     /// estimate, and no entry is pinned to the cycle's time.
     pub(crate) fn settle<B: BatchPayload>(&mut self, ctx: &CuContext, now: CuTime, batch: &mut B) {
+        if !batch.is_empty() {
+            self.read_wall(ctx);
+            self.clock.check_wall(now.as_nanos());
+        }
         let clock = &mut self.clock;
         batch.for_each_time(&mut |device_ns, synced, time| {
             *time = CuTime::from_nanos(clock.map_observed(device_ns, now.as_nanos(), synced));
         });
+        batch.set_clock(BatchClock {
+            source: clock.time_source(),
+            wall_difference_ns: clock.wall_difference_ns(),
+        });
         self.warn_clock(ctx, now);
+    }
+
+    /// For `clock_synced: wall_clock` on a live source: copper's clock against the
+    /// wall clock, as of now.
+    fn read_wall(&mut self, ctx: &CuContext) {
+        if self.rx.live && self.clock.uses_wall_clock() {
+            let offset = host_minus_wall(|| ctx.now().as_nanos(), wall_now_ns);
+            self.clock.set_wall_offset(Some(offset));
+        }
     }
 
     fn warn_clock(&mut self, ctx: &CuContext, now: CuTime) {
@@ -457,6 +483,22 @@ impl StreamTracker {
                     "mid360 {}: clock_synced is passthrough, but the lidar's time is not copper's; estimating the offset instead ({} packets)",
                     self.who,
                     refused
+                );
+            }
+        }
+        let source = self.clock.time_source();
+        if self.clock.uses_wall_clock() && source != self.last_source {
+            let lost = self.last_source == TimeSource::WallClock;
+            self.last_source = source;
+            let off = self.clock.wall_difference_ns().filter(|_| lost);
+            if let Some(off) = off
+                && self.wall_rl.allow(now)
+            {
+                warning!(
+                    ctx,
+                    "mid360 {}: clock_synced is wall_clock, but the lidar's time is not the wall clock's ({} ns from the estimate); estimating the offset instead",
+                    self.who,
+                    off
                 );
             }
         }
@@ -490,6 +532,8 @@ pub trait BatchPayload: CuMsgPayload + Default {
     fn reset(&mut self);
     /// The batch's delivery counts.
     fn counts_mut(&mut self) -> &mut BatchCounts;
+    /// Say how the entries' times were made.
+    fn set_clock(&mut self, clock: BatchClock);
     /// No entries.
     fn is_empty(&self) -> bool;
     /// Copper-time span of the entries.

@@ -13,8 +13,9 @@ use crate::offset::SharedOffsets;
 use crate::protocol::{MotorSpeed, PointRate};
 use crate::stats::{DEFAULT_STAMP_GAP_TOLERANCE_NS, DEFAULT_WINDOW_NS, StatsLimits};
 use crate::timebase::{
-    DEFAULT_MIN_OFFSET_DRIFT_PPM, DEFAULT_MIN_OFFSET_WINDOW_NS, DEFAULT_RX_MAX_AGE_NS, DeviceClock,
-    MinOffsetFilter, SyncedMode, UnsyncedMode, saturate_u32,
+    DEFAULT_MIN_OFFSET_DRIFT_PPM, DEFAULT_MIN_OFFSET_WINDOW_NS, DEFAULT_RX_MAX_AGE_NS,
+    DEFAULT_WALL_CLOCK_LIMIT_NS, DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode,
+    saturate_u32,
 };
 
 pub use crate::capture::{DEFAULT_IMU_BIND, DEFAULT_POINT_BIND, DEFAULT_STATE_BIND};
@@ -70,7 +71,7 @@ pub struct Mid360Config {
     /// timebase, so hardware receive stamps can be used as copper time as they
     /// are (default false: hardware stamps feed only the statistics).
     pub rx_hardware_is_copper_time: bool,
-    /// `clock_synced`: `min_offset` | `passthrough` | `host_now`. Default per task:
+    /// `clock_synced`: `min_offset` | `passthrough` | `wall_clock` | `host_now`. Default per task:
     /// `min_offset` for the lidar and both batch tasks, `host_now` for the plain
     /// IMU task (each plain task's original stamping). In a batch, every mode
     /// but `host_now` places a packet by its lidar stamp, so a batch is spaced
@@ -78,8 +79,14 @@ pub struct Mid360Config {
     /// cycle's time.
     ///
     /// `passthrough` is the right setting when copper runs on the same master
-    /// clock as the lidar (PTP).
+    /// clock as the lidar (PTP). `wall_clock` is the right setting when a PTP
+    /// service on this computer serves the wall clock to the lidar and copper runs
+    /// on another clock.
     pub clock_synced: SyncedMode,
+    /// `wall_clock_limit_us`: largest difference between the wall clock and the
+    /// estimate at which `clock_synced: wall_clock` uses the wall clock. Without
+    /// IMU packets the wall clock may put the packets 5 ms earlier than that.
+    pub wall_clock_limit_ns: u64,
     /// `clock_unsynced`: `host_now` | `min_offset`. Default per task:
     /// `host_now` for the single-packet tasks, `min_offset` for the batch tasks
     /// (where `host_now` would give every packet of a batch the cycle's time).
@@ -193,6 +200,7 @@ impl Mid360Config {
     #[must_use]
     pub fn device_clock(&self) -> DeviceClock {
         DeviceClock::with_modes(self.clock_synced, self.clock_unsynced, self.filter())
+            .with_wall_limit(self.wall_clock_limit_ns)
     }
 
     /// As [`device_clock`](Self::device_clock), for a task. Packets that arrive in
@@ -207,6 +215,7 @@ impl Mid360Config {
             SharedOffsets::private(self.filter())
         };
         DeviceClock::with_offsets(self.clock_synced, self.clock_unsynced, offsets)
+            .with_wall_limit(self.wall_clock_limit_ns)
     }
 
     fn filter(&self) -> MinOffsetFilter {
@@ -321,6 +330,8 @@ impl Mid360Config {
             rx_hardware_is_copper_time: get(c, "rx_hardware_is_copper_time")?.unwrap_or(false),
             clock_synced: get_enum(c, "clock_synced")?.unwrap_or(synced_default),
             clock_unsynced: get_enum(c, "clock_unsynced")?.unwrap_or(unsynced_default),
+            wall_clock_limit_ns: get_in_range::<u64>(c, "wall_clock_limit_us", 1..=100_000)?
+                .map_or(DEFAULT_WALL_CLOCK_LIMIT_NS, |us| us * 1_000),
             min_offset_window_ns: get::<u64>(c, "min_offset_window_ms")?
                 .map_or(DEFAULT_MIN_OFFSET_WINDOW_NS, |ms| {
                     ms.saturating_mul(1_000_000)

@@ -103,7 +103,7 @@ pub use ingest::{
 };
 pub use protocol::{LidarModel, MotorSpeed, PointRate, StateInfo};
 pub use stats::{Mid360StreamStats, StatsLimits, StreamStatsAccumulator};
-pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, UnsyncedMode};
+pub use timebase::{DeviceClock, MinOffsetFilter, SyncedMode, TimeSource, UnsyncedMode};
 
 // The Copper side.
 #[cfg(feature = "copper")]
@@ -126,7 +126,7 @@ mod tracker;
 #[cfg(feature = "copper")]
 pub use {
     batch::{
-        BatchCounts, Mid360ImuBatch, Mid360ImuSample, Mid360PacketInfo, Mid360Point,
+        BatchClock, BatchCounts, Mid360ImuBatch, Mid360ImuSample, Mid360PacketInfo, Mid360Point,
         Mid360PointBatch, Mid360Seq, Mid360StatsRelay,
     },
     config::Mid360Config,

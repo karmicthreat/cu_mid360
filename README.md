@@ -202,7 +202,8 @@ Every key is optional. A value of the wrong type or out of range is an error at 
 |---|---|---|
 | `rx_timestamping` | `off` (`software` with the capture thread) | `software` = kernel receive stamps (`CLOCK_REALTIME`); `hardware` = NIC stamps (the card must stamp **all** packets, e.g. `hwstamp_ctl -r 1`; `ptp4l` may turn it on for PTP packets only; falls back to software, logged once). **Linux only** — elsewhere stamps are absent (one warning) |
 | `rx_hardware_is_copper_time` | `false` | the NIC's PTP hardware clock *is* the copper timebase, so `hardware` receive stamps may be used as copper time (by `min_offset`); otherwise hardware stamps only feed the statistics |
-| `clock_synced` | `min_offset` (lidar, both batch tasks), `host_now` (plain IMU) | synced (PTP/GPS) packets: `min_offset` = as below; `passthrough` = the lidar's stamp *is* copper time, for a Copper clock that follows the same master; `host_now` = ignore the stamp, use `ctx.now()` (in a batch task: one time for the whole cycle). While the lidar's time cannot be Copper's (over 100 ms ahead or 1 s behind), `passthrough` works as `min_offset` and logs a warning |
+| `clock_synced` | `min_offset` (lidar, both batch tasks), `host_now` (plain IMU) | synced (PTP/GPS) packets: `min_offset` = as below; `passthrough` = the lidar's stamp *is* copper time, for a Copper clock that follows the same master; `wall_clock` = the lidar's stamp is this computer's wall clock, for a lidar synced by a PTP service that runs here, and a Copper clock of any kind ([below](#a-lidar-on-ptp)); `host_now` = ignore the stamp, use `ctx.now()` (in a batch task: one time for the whole cycle). While the lidar's time cannot be Copper's (over 100 ms ahead or 1 s behind), `passthrough` works as `min_offset` and logs a warning |
+| `wall_clock_limit_us` | `1000` | with `wall_clock`: largest difference from the estimated offset at which the wall clock is used. Same in the point and IMU tasks |
 | `clock_unsynced` | `host_now` (`min_offset` in batch tasks) | unsynced packets: `host_now` = `ctx.now()`; `min_offset` = the lidar's stamp + the estimated offset between the two clocks ([below](#what-the-times-mean)) |
 | `min_offset_window_ms` | `2000` | time over which the smallest delay is taken. Same in the point and IMU tasks, or they do not share the offset |
 | `min_offset_drift_ppm` | `50` | allowed error of the measured clock rate. Same in both tasks |
@@ -225,6 +226,26 @@ stamps on. It only moves them to Copper's time.
   not correct this. Set it, or estimate it, in your localizer as the time offset
   between lidar and IMU.
 - **Batch tasks** also give the lidar's own stamp of each packet, `device_ns`.
+
+##### A lidar on PTP
+
+A PTP service on this computer (`ptp4l` with software timestamps) gives the lidar the
+wall clock. With `clock_synced: "wall_clock"`, the driver reads the wall clock and
+Copper's clock together in each cycle and moves the stamps by the difference. No
+delay enters, so this is more exact than `min_offset`, and Copper's clock can be any
+clock.
+
+The driver still estimates the offset from arrivals, as a check. If the two differ by
+more than `wall_clock_limit_us` (the PTP service stopped and the lidar drifted away,
+or someone set the wall clock), it uses the estimate, and goes back to the wall clock
+when the two have agreed for a second. Without an IMU task the lidar can fall behind
+by 5 ms more before this shows, because point packets can wait in it. If the lidar's
+clock steps back by less than 100 ms, times are early by the step for up to 0.4 s
+(about 2 s without an IMU task). A replay always uses the estimate. A Mid-360 that lost its PTP master still says
+that it is synced, so an error below the limit does not show. `clock` in each batch
+says which of the two was used, and how far apart they are.
+
+##### The first seconds
 
 At start, Copper measures the rate of its clock over 10 ms. The result is often
 hundreds of ppm off, and sometimes thousands. The driver corrects for it within about
