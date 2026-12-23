@@ -14,7 +14,9 @@
 //!     `host0 + (device_ns − device_ns0)`. `host0` is that packet's receive
 //!     time when it has a usable receive stamp, else host now. Each task
 //!     anchors on its own, so two tasks' timelines can differ by the transit
-//!     difference of their first packets.
+//!     difference of their first packets. When the lidar's clock steps, it
+//!     anchors again: a Mid-360 reports PTP sync about a second before its
+//!     clock jumps from time since boot to the master's time.
 //!   * `passthrough` — the device stamp is already in the copper timebase (the
 //!     lidar and the copper clock follow the same PTP master), so it is used as
 //!     it is.
@@ -175,6 +177,10 @@ pub const DEFAULT_RX_MAX_AGE_NS: u64 = 5_000_000_000;
 /// that reading; anything far beyond is a wall-clock step.
 pub const MAX_RX_FUTURE_NS: u64 = 100_000_000;
 
+/// A synced lidar clock that moved back by more than this, or that puts a packet
+/// this far after host now, has stepped: 100 ms.
+const CLOCK_STEP_NS: u64 = 100_000_000;
+
 /// Wall-clock now, ns since the Unix epoch (0 if the clock is before 1970).
 pub fn wall_now_ns() -> u64 {
     std::time::SystemTime::now()
@@ -320,8 +326,11 @@ fn rx_stamp_within(rx_ns: u64, wall_now_ns: u64, host_now_ns: u64, max_age_ns: u
 pub struct DeviceClock {
     synced_mode: SyncedMode,
     unsynced_mode: UnsyncedMode,
-    /// `(device_ns0, host0)` captured on the first synced packet (anchor mode).
+    /// `(device_ns0, host0)` captured on the first synced packet, and again
+    /// when the lidar's clock steps (anchor mode).
     anchor: Option<(u64, u64)>,
+    /// Device stamp of the latest synced packet observed (anchor mode).
+    last_synced: Option<u64>,
     /// Offset estimator for unsynced packets (`min_offset` mode).
     filter: MinOffsetFilter,
     /// The filter's latest estimate of host − device, ns (`min_offset` mode).
@@ -363,18 +372,38 @@ impl DeviceClock {
 
     /// Whether mapping a packet with this sync state would use its receive
     /// time: unsynced packets in `min_offset` mode, and the synced packet that
-    /// sets the anchor (`anchor` mode, not yet anchored). Converting a receive
-    /// stamp can cost a wall-clock read, so callers skip it otherwise.
+    /// sets the anchor (`anchor` mode, see [`needs_anchor`](Self::needs_anchor)).
+    /// Converting a receive stamp can cost a wall-clock read, so callers skip it
+    /// otherwise.
     #[cfg_attr(
         not(feature = "copper"),
         allow(dead_code, reason = "used by the Copper tasks")
     )]
-    pub(crate) fn wants_rx(&self, is_synced: bool) -> bool {
+    pub(crate) fn wants_rx(&self, device_ns: u64, host_now: u64, is_synced: bool) -> bool {
         if is_synced {
-            self.synced_mode == SyncedMode::Anchor && self.anchor.is_none()
+            self.synced_mode == SyncedMode::Anchor && self.needs_anchor(device_ns, host_now)
         } else {
             self.unsynced_mode == UnsyncedMode::MinOffset
         }
+    }
+
+    /// Whether a synced packet must set the anchor: there is none, or the
+    /// lidar's clock stepped. A packet that maps *before* host now is no sign of
+    /// a step: it may have waited in a queue.
+    fn needs_anchor(&self, device_ns: u64, host_now: u64) -> bool {
+        let Some(anchor) = self.anchor else {
+            return true;
+        };
+        let back = self
+            .last_synced
+            .is_some_and(|last| last.saturating_sub(device_ns) > CLOCK_STEP_NS);
+        back || Self::from_anchor(anchor, device_ns) > host_now.saturating_add(CLOCK_STEP_NS)
+    }
+
+    /// `host0 + (device_ns − device_ns0)`, saturating, so an adversarial
+    /// `device_ns` can neither underflow nor overflow.
+    fn from_anchor((d0, h0): (u64, u64), device_ns: u64) -> u64 {
+        h0.saturating_add(device_ns.saturating_sub(d0))
     }
 
     /// Map one packet's `device_ns` to host time, ns.
@@ -383,8 +412,9 @@ impl DeviceClock {
     ///   touch the anchor or the monotonic clamp.
     /// * **Unsynced, `min_offset`**: feeds the filter with `(device_ns,
     ///   rx_host_ns or host_now)` and returns `device_ns + offset`, clamped.
-    /// * **Synced, `anchor`**: anchors on the first such call — on
-    ///   `(device_ns, rx_host_ns or host_now)` — then returns
+    /// * **Synced, `anchor`**: anchors on the first such call, and again when
+    ///   the lidar's clock steps — on `(device_ns, rx_host_ns or host_now)` —
+    ///   then returns
     ///   `host0 + (device_ns − device_ns0)`, clamped.
     /// * **Synced, `passthrough`**: returns `device_ns`, clamped.
     /// * **Synced, `host_now`**: like unsynced `host_now`.
@@ -422,7 +452,8 @@ impl DeviceClock {
 
     /// Take one packet's evidence about the clocks, without mapping it:
     ///
-    /// * synced, `anchor`, not yet anchored: anchor on `(device_ns, arrival)`;
+    /// * synced, `anchor`, not yet anchored or after a step of the lidar's clock:
+    ///   anchor on `(device_ns, arrival)`;
     /// * unsynced, `min_offset`: feed the filter with `(device_ns, arrival)`.
     ///
     /// The arrival is the receive time when there is one
@@ -437,9 +468,11 @@ impl DeviceClock {
             RxHost::Implausible => None,
         };
         if is_synced {
-            if self.synced_mode == SyncedMode::Anchor && self.anchor.is_none() {
-                let h0 = arrival.unwrap_or(host_now);
-                self.anchor = Some((device_ns, h0));
+            if self.synced_mode == SyncedMode::Anchor {
+                if self.needs_anchor(device_ns, host_now) {
+                    self.anchor = Some((device_ns, arrival.unwrap_or(host_now)));
+                }
+                self.last_synced = Some(device_ns);
             }
         } else if self.unsynced_mode == UnsyncedMode::MinOffset {
             let sample = match arrival {
@@ -461,10 +494,13 @@ impl DeviceClock {
         let mapped_ns = if is_synced {
             match self.synced_mode {
                 SyncedMode::Anchor => {
-                    let (d0, h0) = *self.anchor.get_or_insert((device_ns, host_now));
-                    // Saturating so an adversarial device_ns can never
-                    // underflow/overflow.
-                    h0.saturating_add(device_ns.saturating_sub(d0))
+                    let anchor = *self.anchor.get_or_insert((device_ns, host_now));
+                    // A packet from before a step back in the same batch would
+                    // land far in the future, and the clamp would hold it there.
+                    match Self::from_anchor(anchor, device_ns) {
+                        t if t > host_now.saturating_add(CLOCK_STEP_NS) => host_now,
+                        t => t,
+                    }
                 }
                 SyncedMode::Passthrough => device_ns,
                 SyncedMode::HostNow => return host_now,
@@ -553,7 +589,7 @@ mod tests {
         let mut c = DeviceClock::new();
         c.map(0, t(u64::MAX - 10), true); // anchor near the top of the range
         // A huge forward device delta saturates rather than wrapping.
-        let r = c.map(u64::MAX, t(0), true);
+        let r = c.map(u64::MAX, t(u64::MAX - 5), true);
         assert_eq!(r, t(u64::MAX));
         assert_eq!(c.backward_glitches(), 0);
     }
@@ -738,12 +774,15 @@ mod tests {
     #[test]
     fn anchor_is_taken_at_the_receive_time() {
         let mut c = DeviceClock::new();
-        assert!(c.wants_rx(true) && !c.wants_rx(false));
+        assert!(c.wants_rx(0, 0, true) && !c.wants_rx(0, 0, false));
         assert_eq!(
             c.map_rx(5_000, t(900_000), RxHost::At(500_000), true),
             t(500_000)
         );
-        assert!(!c.wants_rx(true), "anchored: no receive time needed");
+        assert!(
+            !c.wants_rx(7_000, t(900_100), true),
+            "anchored: no receive time needed"
+        );
         assert_eq!(
             c.map_rx(7_000, t(900_100), RxHost::Unusable, true),
             t(502_000)
@@ -841,5 +880,59 @@ mod tests {
             );
             assert_eq!(mapped, t(arrival), "packet {i}");
         }
+    }
+
+    /// Recorded on a Mid-360 when PTP came on: it reports sync, and about a
+    /// second later its clock jumps from time since boot to the master's time.
+    const BOOT_NS: u64 = 38_769_480_781_940;
+    const EPOCH_NS: u64 = 1_797_992_320_252_506_222;
+    const PACKET_NS: u64 = 480_000;
+
+    #[test]
+    fn anchor_follows_a_clock_step_after_sync() {
+        for (before, after) in [(BOOT_NS, EPOCH_NS), (EPOCH_NS, BOOT_NS)] {
+            let mut c = DeviceClock::new();
+            let mut host = 5_000_000_000;
+            for start in [before, after] {
+                for i in 0..2_000 {
+                    host += PACKET_NS;
+                    assert_eq!(c.map(start + i * PACKET_NS, host, true), host);
+                }
+            }
+            assert_eq!(c.backward_glitches(), 0);
+        }
+    }
+
+    #[test]
+    fn a_step_inside_a_batch_never_maps_into_the_future() {
+        for (before, after) in [(BOOT_NS, EPOCH_NS), (EPOCH_NS, BOOT_NS)] {
+            let mut c = DeviceClock::new();
+            let now = 5_000_000_000;
+            assert_eq!(c.map(before, now - 10_000_000, true), now - 10_000_000);
+            let batch = [before + PACKET_NS, after, after + PACKET_NS];
+            for (i, d) in (0u64..).zip(batch) {
+                let arrival = RxHost::At(now - 3_000_000 + i * PACKET_NS);
+                c.observe(d, now, arrival, true);
+            }
+            for d in batch {
+                assert!(c.map_observed(d, now, true) <= now);
+            }
+            let next = now + 10_000_000;
+            assert!(c.map(after + 20 * PACKET_NS, next, true) <= next);
+        }
+    }
+
+    /// Packets that waited in a queue, or were lost there, are no clock step.
+    #[test]
+    fn a_stalled_loop_does_not_move_the_anchor() {
+        let mut c = DeviceClock::new();
+        assert_eq!(c.map(EPOCH_NS, 1_000_000_000, true), 1_000_000_000);
+        // 3 s later: the queue holds the first second, the rest was dropped.
+        let now = 4_000_000_000;
+        for i in 1..2_000 {
+            let t = i * PACKET_NS;
+            assert_eq!(c.map(EPOCH_NS + t, now, true), 1_000_000_000 + t);
+        }
+        assert_eq!(c.map(EPOCH_NS + 3_000_000_000, now, true), now);
     }
 }

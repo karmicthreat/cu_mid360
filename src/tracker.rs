@@ -372,11 +372,12 @@ impl StreamTracker {
         &self,
         now: CuTime,
         wall_ns: &mut Option<u64>,
-        synced: bool,
+        h: &Header,
         dg: &Datagram<'_>,
     ) -> RxHost {
         // Converting the receive stamp may read the wall clock: only when used.
-        if !self.clock.wants_rx(synced) {
+        let synced = h.time_type.is_synced();
+        if !self.clock.wants_rx(h.timestamp_ns, now.as_nanos(), synced) {
             return RxHost::Unusable;
         }
         self.rx
@@ -398,7 +399,7 @@ impl StreamTracker {
         dg: &Datagram<'_>,
     ) -> CuTime {
         let synced = h.time_type.is_synced();
-        let rx = self.rx_host(now, wall_ns, synced, dg);
+        let rx = self.rx_host(now, wall_ns, h, dg);
         let t = CuTime::from_nanos(
             self.clock
                 .map_rx(h.timestamp_ns, now.as_nanos(), rx, synced),
@@ -418,7 +419,7 @@ impl StreamTracker {
         dg: &Datagram<'_>,
     ) {
         let synced = h.time_type.is_synced();
-        let rx = self.rx_host(now, wall_ns, synced, dg);
+        let rx = self.rx_host(now, wall_ns, h, dg);
         self.clock
             .observe(h.timestamp_ns, now.as_nanos(), rx, synced);
     }
