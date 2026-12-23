@@ -226,9 +226,10 @@ stamps on. It only moves them to Copper's time.
   between lidar and IMU.
 - **Batch tasks** also give the lidar's own stamp of each packet, `device_ns`.
 
-At start, Copper measures the rate of its clock over 10 ms. The result is often tens
-of ppm off, and on a busy machine thousands. The driver corrects for it within about
-5 seconds. For a better Copper clock from the start, measure over 1 second:
+At start, Copper measures the rate of its clock over 10 ms. The result is often
+hundreds of ppm off, and sometimes thousands. The driver corrects for it within about
+5 seconds. In the first second, points can be a few milliseconds late, until the first
+IMU packets arrive. For a better Copper clock from the start, measure over 1 second:
 
 ```rust
 let start = std::time::Instant::now();
