@@ -41,8 +41,8 @@ use std::time::{Duration, Instant};
 
 use crate::ingest::{
     CaptureCounts, Datagram, Drained, MAX_DATAGRAM, PacketSource, PcapRecorder, RECV_BUFFER_BYTES,
-    RxStamp, RxTimestamping, SourceEvent, discard_ring, drain_by_recv, is_no_data,
-    v4_or_unspecified,
+    RecordFormat, RecordOptions, RxStamp, RxTimestamping, SourceEvent, discard_ring, drain_by_recv,
+    is_no_data, v4_or_unspecified,
 };
 use crate::protocol::{classify_data, imu_drop_reason, point_drop_reason};
 use crate::ring::{RingConsumer, RingProducer, ring};
@@ -248,6 +248,15 @@ pub struct CaptureOptions {
     /// Record every received datagram to this pcap file (an existing file is
     /// kept; see [`CaptureSource::record_path`]).
     pub record_pcap: Option<String>,
+    /// Compress that file (see `crate::compress`; needs the `compress`
+    /// feature). The recorder's writer thread does the work.
+    pub record_compress: bool,
+    /// `SCHED_FIFO` priority 1–99 for the thread that writes the recording
+    /// (Linux), `None` = normal, also if the calling thread is real-time.
+    pub record_priority: Option<u8>,
+    /// CPU to pin that thread to (Linux), `None` = the CPUs of the calling
+    /// thread.
+    pub record_cpu: Option<usize>,
     /// `SCHED_FIFO` priority 1–99 for the thread (Linux), `None` = unchanged.
     pub priority: Option<u8>,
     /// CPU to pin the thread to (Linux), `None` = unchanged.
@@ -268,6 +277,9 @@ impl CaptureOptions {
             rx_timestamping: RxTimestamping::Off,
             ring_slots: stream.default_ring_slots(),
             record_pcap: None,
+            record_compress: false,
+            record_priority: None,
+            record_cpu: None,
             priority: None,
             cpu: None,
             measure_latency: false,
@@ -305,7 +317,14 @@ impl CaptureSource {
         let local = v4_or_unspecified(socket.local_addr()?);
         let (tx, events) = channel();
         let rec = match opts.record_pcap.as_deref() {
-            Some(path) => Some(PcapRecorder::create(path, local, tx.clone())?),
+            Some(path) => {
+                let options = RecordOptions {
+                    format: RecordFormat::new(opts.record_compress)?,
+                    priority: opts.record_priority,
+                    cpu: opts.record_cpu,
+                };
+                Some(PcapRecorder::create(path, local, options, tx.clone())?)
+            }
             None => None,
         };
         let record_path = rec.as_ref().and_then(|r| r.path().map(Path::to_path_buf));
@@ -494,6 +513,36 @@ fn on_recv_error(counters: &CaptureCounters, e: &io::Error) {
 /// Apply the `priority` / `cpu` options to the calling thread, reporting a
 /// setting that is refused or unsupported.
 fn apply_scheduling(events: &Sender<SourceEvent>, priority: Option<u8>, cpu: Option<usize>) {
+    schedule(events, ["priority", "cpu"], priority, cpu);
+}
+
+/// The scheduling of a recorder's writer thread. On Linux a thread inherits the
+/// scheduling of the one that starts it. The writer must not compete with a
+/// real-time thread, so it goes back to normal first, and stays there if
+/// `priority` is not set or refused.
+pub(crate) fn record_scheduling(
+    events: &Sender<SourceEvent>,
+    priority: Option<u8>,
+    cpu: Option<usize>,
+) {
+    #[cfg(target_os = "linux")]
+    if let Err(e) = linux::leave_real_time() {
+        let _ = events.send(SourceEvent::SchedulingRefused {
+            setting: "record_priority",
+            error: format!("normal: {e}"),
+        });
+    }
+    schedule(events, ["record_priority", "record_cpu"], priority, cpu);
+}
+
+/// Pin the calling thread to `cpu` and give it `SCHED_FIFO` priority `priority`,
+/// where set. `names` are those of the two settings, for the events.
+fn schedule(
+    events: &Sender<SourceEvent>,
+    names: [&'static str; 2],
+    priority: Option<u8>,
+    cpu: Option<usize>,
+) {
     let refused = |setting, error: String| {
         let _ = events.send(SourceEvent::SchedulingRefused { setting, error });
     };
@@ -505,7 +554,7 @@ fn apply_scheduling(events: &Sender<SourceEvent>, priority: Option<u8>, cpu: Opt
                 .set(cpu)
                 .and_then(|()| nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set))
             {
-                refused("cpu", format!("{cpu}: {e}"));
+                refused(names[1], format!("{cpu}: {e}"));
             }
         }
         if let Some(p) = priority {
@@ -524,15 +573,12 @@ fn apply_scheduling(events: &Sender<SourceEvent>, priority: Option<u8>, cpu: Opt
                     .map_err(|e| format!("{e:?}"))
                 });
             if let Err(e) = r {
-                refused(
-                    "priority",
-                    format!("{p}: {e} (needs CAP_SYS_NICE / rtprio)"),
-                );
+                refused(names[0], format!("{p}: {e} (needs CAP_SYS_NICE / rtprio)"));
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
-    for (setting, set) in [("priority", priority.is_some()), ("cpu", cpu.is_some())] {
+    for (setting, set) in [(names[0], priority.is_some()), (names[1], cpu.is_some())] {
         if set {
             refused(setting, "needs Linux".to_string());
         }
@@ -631,6 +677,32 @@ impl LatencyHistogram {
 /// through nix's safe API (no `unsafe` here).
 #[cfg(target_os = "linux")]
 mod linux {
+    /// Put the calling thread under normal scheduling if it is under real-time
+    /// scheduling. Otherwise leave it, and its nice value, alone.
+    pub(super) fn leave_real_time() -> Result<(), String> {
+        use thread_priority::{
+            NormalThreadSchedulePolicy, ThreadPriority, ThreadPriorityOsValue,
+            ThreadSchedulePolicy, set_thread_priority_and_policy, thread_native_id,
+            thread_schedule_policy,
+        };
+        let real_time = || {
+            thread_schedule_policy().is_ok_and(|p| matches!(p, ThreadSchedulePolicy::Realtime(_)))
+        };
+        if !real_time() {
+            return Ok(());
+        }
+        let set = set_thread_priority_and_policy(
+            thread_native_id(),
+            ThreadPriority::Os(ThreadPriorityOsValue::default()), // nice 0
+            ThreadSchedulePolicy::Normal(NormalThreadSchedulePolicy::Other),
+        );
+        // It sets the policy first; a refused nice value does not matter.
+        if real_time() {
+            return Err(format!("{set:?}"));
+        }
+        Ok(())
+    }
+
     use std::io::{self, IoSliceMut};
     use std::net::UdpSocket;
     use std::os::fd::AsRawFd;
@@ -1028,6 +1100,48 @@ mod tests {
         assert_eq!(recorded, 31, "valid and refused datagrams recorded");
     }
 
+    /// A compressed recording by the capture thread, replayed.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_compressed_recording_replays_what_was_received() {
+        let path = std::env::temp_dir().join(format!("cu_mid360_cap_{}.m36z", std::process::id()));
+        let mut opts = CaptureOptions::new(Stream::Points, "127.0.0.1:0");
+        opts.record_pcap = Some(path.to_string_lossy().into_owned());
+        opts.record_compress = true;
+        let mut cap = CaptureSource::spawn(&opts).expect("spawn");
+        let to = cap.local_addr().unwrap();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..600u16 {
+            tx.send_to(&point_packet(i, 0, 96), to).unwrap();
+            if i % 50 == 0 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cap.capture_counts().received < 600 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut live = Vec::new();
+        cap.drain(1_000, &mut |d| {
+            live.push((d.data.to_vec(), d.src, d.rx_stamp));
+        })
+        .unwrap();
+        cap.close();
+        assert!(cap.next_event().is_none(), "nothing was lost");
+        assert_eq!(live.len(), 600);
+
+        let replay = crate::PcapReplaySource::open(&path, Some(to.port()));
+        std::fs::remove_file(&path).expect("clean up");
+        let mut replay = replay.expect("open");
+        let mut again = Vec::new();
+        replay
+            .drain(1_000, &mut |d| {
+                again.push((d.data.to_vec(), d.src, d.rx_stamp));
+            })
+            .unwrap();
+        assert!(again == live);
+    }
+
     #[test]
     fn scheduling_keys_do_not_stop_the_capture() {
         // Usually refused in a container (no CAP_SYS_NICE): must warn, not fail.
@@ -1061,6 +1175,52 @@ mod tests {
             "{event}"
         );
         assert_eq!(src.next_event(), None, "once");
+    }
+
+    #[test]
+    fn a_refused_recorder_setting_is_reported_and_it_still_records() {
+        let path =
+            std::env::temp_dir().join(format!("cu_mid360_sched_{}.pcap", std::process::id()));
+        let mut opts = CaptureOptions::new(Stream::Points, "127.0.0.1:0");
+        opts.record_pcap = Some(path.to_string_lossy().into_owned());
+        opts.record_cpu = Some(1_000_000);
+        let mut src = CaptureSource::spawn(&opts).expect("spawn");
+        src.close(); // both threads have run
+        let _ = std::fs::remove_file(&path);
+        let event = src.next_event().expect("reported");
+        let setting = "record_cpu";
+        assert!(
+            matches!(event, SourceEvent::SchedulingRefused { setting: s, .. } if s == setting),
+            "{event}"
+        );
+        assert_eq!(src.next_event(), None, "recording went on");
+    }
+
+    /// A writer started from a real-time thread. Needs the right to be one: where
+    /// that is refused it checks nothing, unless `MID360_TEST_REAL_TIME` is set (as
+    /// in CI).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_recorder_does_not_inherit_real_time_scheduling() {
+        use thread_priority::{ThreadSchedulePolicy, thread_schedule_policy};
+        std::thread::spawn(|| {
+            let (tx, events) = channel();
+            schedule(&tx, ["priority", "cpu"], Some(10), None);
+            if let Ok(refused) = events.try_recv() {
+                let must = std::env::var_os("MID360_TEST_REAL_TIME").is_some();
+                assert!(!must, "{refused}");
+                return;
+            }
+            let policy = std::thread::spawn(move || {
+                record_scheduling(&tx, None, None);
+                thread_schedule_policy().unwrap()
+            });
+            let policy = policy.join().unwrap();
+            assert!(matches!(policy, ThreadSchedulePolicy::Normal(_)));
+            assert!(events.try_recv().is_err(), "nothing refused");
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

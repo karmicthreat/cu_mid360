@@ -9,8 +9,8 @@
 //!   receive stamps on Linux).
 //! * [`ScriptedSource`] — canned frames (and optional stamps) for tests.
 //! * [`RecordingSource`] — wraps any source and appends every datagram to a
-//!   Wireshark-readable pcap.
-//! * [`PcapReplaySource`] — replays such a pcap (or an ordinary Wireshark
+//!   Wireshark-readable pcap, or a compressed file (`compress` feature).
+//! * [`PcapReplaySource`] — replays such a file (or an ordinary Wireshark
 //!   capture of the lidar), unpaced or paced against a supplied clock.
 //!
 //! Alternate **capture** backends (AF_XDP, libpcap) remain explicit non-goals;
@@ -28,11 +28,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 #[cfg(feature = "copper")]
 use cu29::prelude::*;
 
-use crate::pcap::{PcapReader, PcapWriter};
+use crate::capture::record_scheduling;
+#[cfg(feature = "compress")]
+use crate::compress::{CompressedReader, CompressedWriter};
+use crate::pcap::{PcapReader, PcapWriter, UdpDatagram};
 use crate::ring::{RingConsumer, RingProducer, ring};
 use crate::timebase::wall_now_ns;
 
@@ -234,8 +238,9 @@ pub enum SourceEvent {
     /// Hardware stamps were asked for and the network card supplied none:
     /// software stamps are used.
     NoHardwareStamps,
-    /// The capture thread runs with its default scheduling: `setting` was
-    /// refused, or needs Linux.
+    /// A thread runs with its default scheduling: `setting` was refused, or
+    /// needs Linux. `priority` and `cpu` are the capture thread's,
+    /// `record_priority` and `record_cpu` the recorder's.
     SchedulingRefused {
         setting: &'static str,
         error: String,
@@ -247,6 +252,16 @@ pub enum SourceEvent {
     RecordsDropped(u64),
     /// The replay ended early at a record that cannot be read.
     ReplayStopped(String),
+    /// A compressed recording is not complete. Reported when first seen, and with
+    /// the totals at the end.
+    ReplayIncomplete {
+        /// Records that never reached the file: the disk was too slow.
+        lost_records: u64,
+        /// Bytes skipped as damaged or cut short.
+        skipped_bytes: u64,
+        /// Blocks missing or damaged, by their numbers.
+        missing_blocks: u64,
+    },
 }
 
 impl std::fmt::Display for SourceEvent {
@@ -260,7 +275,7 @@ impl std::fmt::Display for SourceEvent {
                 "the network card supplied no hardware stamp; using software stamps (is ptp4l / hwstamp_ctl enabling RX stamping on this interface?)"
             ),
             Self::SchedulingRefused { setting, error } => {
-                write!(f, "capture thread: {setting} refused: {error}")
+                write!(f, "thread {setting} refused: {error}")
             }
             Self::RecordingFailed(e) => write!(f, "recording stopped: {e}"),
             Self::RecordsDropped(n) => write!(
@@ -268,6 +283,14 @@ impl std::fmt::Display for SourceEvent {
                 "the disk is too slow for the recording; {n} record(s) dropped so far"
             ),
             Self::ReplayStopped(e) => write!(f, "replay stopped: {e}"),
+            Self::ReplayIncomplete {
+                lost_records,
+                skipped_bytes,
+                missing_blocks,
+            } => write!(
+                f,
+                "the recording is not complete: {lost_records} record(s) lost to a slow disk, {missing_blocks} block(s) missing or damaged, {skipped_bytes} byte(s) skipped so far"
+            ),
         }
     }
 }
@@ -806,13 +829,181 @@ const fn is_wall_clock(kind: RxStampKind) -> bool {
 const RECORD_SLOTS: usize = 2048;
 /// How long the recorder's writer sleeps when its ring is empty.
 const RECORD_IDLE: std::time::Duration = std::time::Duration::from_millis(5);
+/// How often it looks for data that waits to be written.
+const RECORD_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The raw pcap recorder (ns timestamps, synthesised Ethernet/IPv4/UDP headers
+/// The format of a recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordFormat {
+    Pcap,
+    #[cfg(feature = "compress")]
+    Compressed,
+}
+
+impl RecordFormat {
+    /// An error if this build cannot compress.
+    pub(crate) fn new(compress: bool) -> io::Result<Self> {
+        match compress {
+            false => Ok(Self::Pcap),
+            #[cfg(feature = "compress")]
+            true => Ok(Self::Compressed),
+            #[cfg(not(feature = "compress"))]
+            true => Err(needs_compress("a compressed recording")),
+        }
+    }
+}
+
+/// How to record.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RecordOptions {
+    pub format: RecordFormat,
+    /// `SCHED_FIFO` priority of the writer thread, `None` = normal.
+    pub priority: Option<u8>,
+    /// CPU to pin the writer thread to, `None` = that of the thread it is
+    /// started from.
+    pub cpu: Option<usize>,
+}
+
+impl From<RecordFormat> for RecordOptions {
+    fn from(format: RecordFormat) -> Self {
+        Self {
+            format,
+            priority: None,
+            cpu: None,
+        }
+    }
+}
+
+#[cfg(not(feature = "compress"))]
+fn needs_compress(what: &str) -> io::Error {
+    io::Error::new(
+        ErrorKind::Unsupported,
+        format!("{what} needs the `compress` feature of cu-mid360"),
+    )
+}
+
+/// The writer thread's output.
+enum RecordWriter<W: Write> {
+    Pcap(PcapWriter<W>),
+    #[cfg(feature = "compress")]
+    Compressed(Box<CompressedWriter<W>>),
+}
+
+impl<W: Write> RecordWriter<W> {
+    fn new(out: W, format: RecordFormat) -> io::Result<Self> {
+        Ok(match format {
+            RecordFormat::Pcap => Self::Pcap(PcapWriter::new(out)?),
+            #[cfg(feature = "compress")]
+            RecordFormat::Compressed => Self::Compressed(Box::new(CompressedWriter::new(out)?)),
+        })
+    }
+
+    fn write(
+        &mut self,
+        record_ns: u64,
+        rx: Option<RxStamp>,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        payload: &[u8],
+    ) -> io::Result<()> {
+        match self {
+            Self::Pcap(w) => w.write_udp_stamped(record_ns, rx, src, dst, payload),
+            #[cfg(feature = "compress")]
+            Self::Compressed(w) => w.write_udp_stamped(record_ns, rx, src, dst, payload),
+        }
+    }
+
+    /// `n` records are missing before the next one.
+    fn records_lost(&mut self, n: u64) {
+        match self {
+            Self::Pcap(_) => {
+                let _ = n; // A pcap has no place for it.
+            }
+            #[cfg(feature = "compress")]
+            Self::Compressed(w) => w.records_lost(n),
+        }
+    }
+
+    /// About once a second: write what has waited since the last call.
+    fn write_if_idle(&mut self) -> io::Result<()> {
+        match self {
+            Self::Pcap(_) => Ok(()),
+            #[cfg(feature = "compress")]
+            Self::Compressed(w) => w.write_if_idle(),
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Pcap(w) => w.into_inner().flush(),
+            #[cfg(feature = "compress")]
+            Self::Compressed(w) => w.finish().map(drop),
+        }
+    }
+}
+
+/// A recording being replayed.
+enum RecordReader {
+    Pcap(PcapReader<Box<dyn Read + Send>>),
+    #[cfg(feature = "compress")]
+    Compressed(Box<CompressedReader<Box<dyn Read + Send>>>),
+}
+
+impl RecordReader {
+    /// Tells the format by the first bytes.
+    fn new(mut reader: impl Read + Send + 'static) -> io::Result<Self> {
+        #[cfg(feature = "compress")]
+        use crate::compress::{START, is_compressed};
+        #[cfg(not(feature = "compress"))]
+        const START: usize = 4;
+        #[cfg(not(feature = "compress"))]
+        let is_compressed = |start: &[u8]| start == b"M36Z";
+
+        let mut start = Vec::with_capacity(START);
+        reader.by_ref().take(START as u64).read_to_end(&mut start)?;
+        let compressed = is_compressed(&start);
+        let whole: Box<dyn Read + Send> = Box::new(io::Cursor::new(start).chain(reader));
+        if compressed {
+            #[cfg(feature = "compress")]
+            return Ok(Self::Compressed(Box::new(CompressedReader::new(whole)?)));
+            #[cfg(not(feature = "compress"))]
+            return Err(needs_compress("replaying a compressed recording"));
+        }
+        Ok(Self::Pcap(PcapReader::new(whole)?))
+    }
+
+    fn next_udp(&mut self, dst_port: Option<u16>) -> io::Result<Option<UdpDatagram<'_>>> {
+        match self {
+            Self::Pcap(r) => r.next_udp(dst_port),
+            #[cfg(feature = "compress")]
+            Self::Compressed(r) => r.next_udp(dst_port),
+        }
+    }
+
+    /// Lost records, skipped bytes and missing blocks so far. A pcap cannot tell.
+    fn missing(&self) -> [u64; 3] {
+        match self {
+            Self::Pcap(_) => [0; 3],
+            #[cfg(feature = "compress")]
+            Self::Compressed(r) => [r.lost_records(), r.skipped_bytes(), r.missing_blocks()],
+        }
+    }
+
+    fn current(&self) -> Option<UdpDatagram<'_>> {
+        match self {
+            Self::Pcap(r) => r.current(),
+            #[cfg(feature = "compress")]
+            Self::Compressed(r) => r.current(),
+        }
+    }
+}
+
+/// The raw recorder: pcap (ns timestamps, synthesised Ethernet/IPv4/UDP headers
 /// — Wireshark opens it), used by a capture thread and by [`RecordingSource`].
 ///
 /// [`push`](Self::push) copies a datagram into a ring of [`MAX_DATAGRAM`]-byte
 /// slots allocated up front (no allocation, lock or log per datagram); a
-/// writer thread owns the output and polls the ring. If the writer falls a
+/// writer thread owns the output, compresses if asked, and polls the ring. If the writer falls a
 /// whole ring behind, the oldest records are overwritten and counted. A
 /// write error stops the recording, never the caller. Both are sent to `events`. [`finish`](Self::finish) — or dropping it — lets
 /// the writer empty the ring, flush and exit.
@@ -864,11 +1055,12 @@ impl PcapRecorder {
     pub(crate) fn create(
         path: impl AsRef<Path>,
         local: SocketAddrV4,
+        options: RecordOptions,
         events: Sender<SourceEvent>,
     ) -> io::Result<Self> {
         let (file, path) = create_numbered(path.as_ref())?;
         let file = BufWriter::with_capacity(64 * 1024, file);
-        let mut rec = Self::new(file, local, RECORD_SLOTS, events)?;
+        let mut rec = Self::new(file, local, options, RECORD_SLOTS, events)?;
         rec.path = Some(path);
         Ok(rec)
     }
@@ -882,11 +1074,12 @@ impl PcapRecorder {
     pub(crate) fn new(
         out: impl Write + Send + 'static,
         local: SocketAddrV4,
+        options: RecordOptions,
         slots: usize,
         events: Sender<SourceEvent>,
     ) -> io::Result<Self> {
-        // The global header is written here, so an unwritable file fails now.
-        let mut pcap = PcapWriter::new(out)?;
+        // The file header is written here, so an unwritable file fails now.
+        let mut file = RecordWriter::new(out, options.format)?;
         let (ring, mut cons) = ring(slots, MAX_DATAGRAM);
         let overwritten = Arc::new(AtomicU64::new(0));
         let done = Arc::new(AtomicBool::new(false));
@@ -894,11 +1087,22 @@ impl PcapRecorder {
         let writer = std::thread::Builder::new()
             .name("mid360-pcap".to_string())
             .spawn(move || {
+                record_scheduling(&report, options.priority, options.cpu);
+                let failed = |e: io::Error| {
+                    let _ = report.send(SourceEvent::RecordingFailed(e.to_string()));
+                };
                 let mut buf = [0u8; MAX_DATAGRAM];
+                let mut noted = 0;
+                let mut flushed = Instant::now();
                 loop {
                     // Read `stop` first: once set, one more pass empties the ring.
                     let last = stop.load(Ordering::Acquire);
                     while let Some(e) = cons.pop(&mut buf) {
+                        let dropped = cons.dropped();
+                        if dropped > noted {
+                            file.records_lost(dropped - noted);
+                            noted = dropped;
+                        }
                         // A datagram without a wall-clock stamp carries its
                         // recording time in `aux`.
                         let record_ns = match (e.stamp, e.aux) {
@@ -907,11 +1111,8 @@ impl PcapRecorder {
                             (_, None) => 0,
                         };
                         let payload = &buf[..e.len];
-                        if let Err(err) =
-                            pcap.write_udp_stamped(record_ns, e.stamp, e.src, local, payload)
-                        {
-                            let _ = report.send(SourceEvent::RecordingFailed(err.to_string()));
-                            return;
+                        if let Err(e) = file.write(record_ns, e.stamp, e.src, local, payload) {
+                            return failed(e);
                         }
                     }
                     if cons.dropped() > 0 && lost.swap(cons.dropped(), Ordering::Relaxed) == 0 {
@@ -920,10 +1121,16 @@ impl PcapRecorder {
                     if last {
                         break;
                     }
+                    if flushed.elapsed() >= RECORD_FLUSH {
+                        flushed = Instant::now();
+                        if let Err(e) = file.write_if_idle() {
+                            return failed(e);
+                        }
+                    }
                     std::thread::sleep(RECORD_IDLE);
                 }
-                if let Err(e) = pcap.into_inner().flush() {
-                    let _ = report.send(SourceEvent::RecordingFailed(e.to_string()));
+                if let Err(e) = file.finish() {
+                    failed(e);
                 }
             })?;
         Ok(Self {
@@ -996,10 +1203,30 @@ impl<S: PacketSource> RecordingSource<S> {
     /// `name-2.pcap`, … next to it ([`path`](Self::path) tells which).
     /// `local` is the host address written as the destination of every record.
     pub fn create(inner: S, path: impl AsRef<Path>, local: SocketAddr) -> io::Result<Self> {
+        Self::create_as(inner, path, local, RecordFormat::Pcap.into())
+    }
+
+    /// [`create`](Self::create), but compressed (see [`crate::compress`]). The
+    /// writer thread does the work.
+    #[cfg(feature = "compress")]
+    pub fn create_compressed(
+        inner: S,
+        path: impl AsRef<Path>,
+        local: SocketAddr,
+    ) -> io::Result<Self> {
+        Self::create_as(inner, path, local, RecordFormat::Compressed.into())
+    }
+
+    pub(crate) fn create_as(
+        inner: S,
+        path: impl AsRef<Path>,
+        local: SocketAddr,
+        options: RecordOptions,
+    ) -> io::Result<Self> {
         let (tx, events) = channel();
         Ok(Self {
             inner,
-            recorder: PcapRecorder::create(path, v4_or_unspecified(local), tx)?,
+            recorder: PcapRecorder::create(path, v4_or_unspecified(local), options, tx)?,
             events,
         })
     }
@@ -1019,7 +1246,13 @@ impl<S: PacketSource> RecordingSource<S> {
         let (tx, events) = channel();
         Ok(Self {
             inner,
-            recorder: PcapRecorder::new(out, v4_or_unspecified(local), RECORD_SLOTS, tx)?,
+            recorder: PcapRecorder::new(
+                out,
+                v4_or_unspecified(local),
+                RecordFormat::Pcap.into(),
+                RECORD_SLOTS,
+                tx,
+            )?,
             events,
         })
     }
@@ -1079,7 +1312,8 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
     }
 }
 
-/// Replays the UDP datagrams of a classic pcap (as written by
+/// Replays the UDP datagrams of a recording: a compressed one
+/// (`compress` feature), or a classic pcap (as written by
 /// [`RecordingSource`], or an ordinary Wireshark capture of the lidar) as a
 /// [`PacketSource`]. Each datagram carries the receive stamp the recording
 /// kept for it, of its original kind and value (none if it had none); a
@@ -1087,7 +1321,7 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
 /// stamps. A merged file (several streams, e.g. a Wireshark capture) is fine:
 /// the port filter picks one stream.
 ///
-/// * A [`PcapReader`] plus a destination-port filter (`dst_port`, e.g. 56301
+/// * A reader plus a destination-port filter (`dst_port`, e.g. 56301
 ///   for points) and optional pacing.
 /// * **Unpaced** by default: one datagram per `recv` as fast as the caller
 ///   polls. [`paced`](Self::paced) instead releases each datagram once the
@@ -1097,7 +1331,7 @@ impl<S: PacketSource> PacketSource for RecordingSource<S> {
 ///   [`SourceEvent::ReplayStopped`])
 ///   it reports idle forever.
 pub struct PcapReplaySource {
-    reader: PcapReader<Box<dyn Read + Send>>,
+    reader: RecordReader,
     dst_port: Option<u16>,
     /// The reader's current datagram is held back by pacing.
     pending: bool,
@@ -1105,6 +1339,8 @@ pub struct PcapReplaySource {
     finished: bool,
     /// A problem not yet reported.
     event: Option<SourceEvent>,
+    /// `RecordReader::missing`, as last reported.
+    missing: [u64; 3],
     /// A capture ring between the paced release and [`drain`](PacketSource::drain)
     /// (see [`buffered`](PcapReplaySource::buffered)), and its slots.
     buffer: Option<(RingProducer, RingConsumer)>,
@@ -1120,7 +1356,7 @@ struct Pacing {
 }
 
 impl PcapReplaySource {
-    /// Open the capture at `path`. `dst_port = None` replays every UDP datagram.
+    /// Open the recording at `path`. `dst_port = None` replays every UDP datagram.
     pub fn open(path: impl AsRef<Path>, dst_port: Option<u16>) -> io::Result<Self> {
         Self::from_reader(File::open(path)?, dst_port)
     }
@@ -1131,12 +1367,13 @@ impl PcapReplaySource {
         dst_port: Option<u16>,
     ) -> io::Result<Self> {
         Ok(Self {
-            reader: PcapReader::new(Box::new(reader) as Box<dyn Read + Send>)?,
+            reader: RecordReader::new(reader)?,
             dst_port,
             pending: false,
             pacing: None,
             finished: false,
             event: None,
+            missing: [0; 3],
             buffer: None,
             buffer_slots: None,
         })
@@ -1193,6 +1430,15 @@ impl PacketSource for PcapReplaySource {
                     self.finished = true;
                 }
                 Err(e) => return Err(e),
+            }
+            let missing = self.reader.missing();
+            if missing != self.missing && (self.finished || self.missing == [0; 3]) {
+                self.missing = missing;
+                self.event = Some(SourceEvent::ReplayIncomplete {
+                    lost_records: missing[0],
+                    skipped_bytes: missing[1],
+                    missing_blocks: missing[2],
+                });
             }
         }
         let Some(d) = self.reader.current().filter(|_| self.pending) else {
@@ -1702,7 +1948,8 @@ mod tests {
         let gate = Gate(open.clone(), 0, out.clone());
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1);
         let (tx, events) = channel();
-        let mut rec = PcapRecorder::new(gate, local, 2, tx).expect("recorder");
+        let mut rec =
+            PcapRecorder::new(gate, local, RecordFormat::Pcap.into(), 2, tx).expect("recorder");
         for i in 0..10u8 {
             rec.push(&[i], local, None);
         }
@@ -1738,7 +1985,14 @@ mod tests {
         let out = Shared::default();
         let local = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 5), 56301);
         let lidar = SocketAddrV4::new(Ipv4Addr::new(192, 168, 1, 3), 56300);
-        let mut rec = PcapRecorder::new(out.clone(), local, 64, channel().0).expect("recorder");
+        let mut rec = PcapRecorder::new(
+            out.clone(),
+            local,
+            RecordFormat::Pcap.into(),
+            64,
+            channel().0,
+        )
+        .expect("recorder");
         let start = wall_now_ns();
         let mut sent = Vec::new();
         for i in 0..24u64 {
@@ -1831,5 +2085,106 @@ mod tests {
             n += 1;
         }
         assert_eq!(n, 10, "every drained datagram was recorded");
+    }
+
+    /// Each record is in a compressed recording or counted there as lost.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_compressed_recording_counts_what_a_slow_disk_lost() {
+        /// Blocks the writer from the first block on, until released.
+        struct Gate(Arc<AtomicBool>, usize, Shared);
+        impl Write for Gate {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.1 += 1;
+                while self.1 > 1 && !self.0.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                self.2.write(b)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let open = Arc::new(AtomicBool::new(false));
+        let out = Shared::default();
+        let gate = Gate(open.clone(), 0, out.clone());
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        let options = RecordFormat::Compressed.into();
+        let mut rec = PcapRecorder::new(gate, to, options, 300, channel().0).unwrap();
+        for i in 0..2_000u16 {
+            rec.push(&i.to_le_bytes(), to, None);
+            if i % 100 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        open.store(true, Ordering::Release);
+        let dropped = rec.finish();
+        assert!(dropped > 0);
+        let file = std::mem::take(&mut *out.0.lock().unwrap());
+        let mut r = CompressedReader::new(&file[..]).unwrap();
+        let mut n = 0;
+        while r.next_udp(None).unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!((r.lost_records(), n + dropped), (dropped, 2_000));
+    }
+
+    /// What a slow disk lost is in the compressed recording, and a replay tells.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_replay_reports_an_incomplete_recording() {
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let mut w = CompressedWriter::new(Vec::new()).unwrap();
+        w.records_lost(5);
+        for ns in 0..2 {
+            w.write_udp_stamped(ns, None, to, to, b"x").unwrap();
+        }
+        let mut file = w.finish().unwrap();
+        file.extend([0; 10]);
+        let mut replay = PcapReplaySource::from_reader(io::Cursor::new(file), None).unwrap();
+        let mut buf = [0; 10];
+        let incomplete = |lost_records, skipped_bytes| {
+            Some(SourceEvent::ReplayIncomplete {
+                lost_records,
+                skipped_bytes,
+                missing_blocks: 0,
+            })
+        };
+        assert!(replay.recv(&mut buf).unwrap().is_some());
+        assert_eq!(replay.next_event(), incomplete(5, 0));
+        assert!(replay.recv(&mut buf).unwrap().is_some());
+        assert_eq!(replay.next_event(), None);
+        assert!(replay.recv(&mut buf).unwrap().is_none());
+        assert_eq!(replay.next_event(), incomplete(5, 10));
+        assert!(replay.recv(&mut buf).unwrap().is_none());
+        assert_eq!(replay.next_event(), None);
+    }
+
+    /// The last datagrams of a stream that stops reach the file without a stop
+    /// of the recorder.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn a_compressed_recording_does_not_wait_for_more_data() {
+        let path = std::env::temp_dir().join(format!("cu_mid360_idle_{}.m36z", std::process::id()));
+        let to = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 7);
+        let options = RecordFormat::Compressed.into();
+        let mut rec = PcapRecorder::create(&path, to, options, channel().0).unwrap();
+        rec.push(b"last words", to, None);
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        let found = loop {
+            let mut r = CompressedReader::new(File::open(&path).unwrap());
+            if let Ok(r) = r.as_mut()
+                && r.next_udp(None).unwrap().is_some()
+            {
+                break true;
+            }
+            if Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        drop(rec);
+        std::fs::remove_file(&path).unwrap();
+        assert!(found);
     }
 }

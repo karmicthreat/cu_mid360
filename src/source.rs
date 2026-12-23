@@ -11,8 +11,8 @@ use crate::capture::{CaptureOptions, CaptureSource, Stream};
 use crate::config::{Mid360Config, parse_bind};
 use crate::control::{LIDAR_IMU_PORT, LIDAR_POINT_PORT};
 use crate::ingest::{
-    AfInetSource, PacketSource, PcapReplaySource, RECV_BUFFER_BYTES, RecordingSource,
-    RxTimestamping,
+    AfInetSource, PacketSource, PcapReplaySource, RECV_BUFFER_BYTES, RecordFormat, RecordOptions,
+    RecordingSource, RxTimestamping,
 };
 
 /// A task's [`PacketSource`] and how it behaves over stop and start.
@@ -167,6 +167,9 @@ fn open_source(cfg: &Mid360Config, stream: Stream) -> io::Result<Box<dyn PacketS
                 rx_timestamping: rx,
                 ring_slots: slots,
                 record_pcap: cfg.record_pcap.clone(),
+                record_compress: cfg.record_compress,
+                record_priority: cfg.record_priority,
+                record_cpu: cfg.record_cpu,
                 priority: cfg.capture_priority,
                 cpu: cfg.capture_cpu,
                 measure_latency: false,
@@ -190,7 +193,16 @@ fn open_source(cfg: &Mid360Config, stream: Stream) -> io::Result<Box<dyn PacketS
     };
     match cfg.record_pcap.as_deref() {
         Some(path) => {
-            let rec = RecordingSource::create(source, path, local)?;
+            let rec = RecordingSource::create_as(
+                source,
+                path,
+                local,
+                RecordOptions {
+                    format: RecordFormat::new(cfg.record_compress)?,
+                    priority: cfg.record_priority,
+                    cpu: cfg.record_cpu,
+                },
+            )?;
             if let Some(path) = rec.path() {
                 info!(
                     "mid360 {}: recording to {}",
