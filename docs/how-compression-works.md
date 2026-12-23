@@ -188,6 +188,8 @@ exactly, but how small it gets was not measured.
 ## About the numbers
 
 All sizes and errors are from one recording of 6.2 s with a real Mid-360, points and IMU; 84 % of the
-slots hold a point. The format was tuned on this recording, and no other was measured. Another
-scene gives other sizes. The figures of the beams show
+slots hold a point. The format was tuned on this recording, which is 6.8 times smaller than its pcap.
+A second one, 60 s of another scene, is 6.6 times smaller. The lidar stood still in the second and
+probably in the first: a moving one was not measured. Another scene gives other sizes. The figures of
+the beams show
 `tests/data/mid360.pcap`; its beam directions are real, its ranges and reflectivity are not.
