@@ -324,8 +324,8 @@ config: { "record_pcap": "points.m36z", "record_compress": true },
 - Points are packed as single return, the only mode in Livox's protocol document.
 - To open a recording in Wireshark, make a pcap of it:
   `cargo run --release --features compress --example convert -- points.m36z points.pcap`
-- The format is described in
-  [`docs/compressed-recording.md`](docs/compressed-recording.md).
+- [How it works](docs/how-compression-works.md), and the
+  [description of the format](docs/compressed-recording.md).
 
 ## Protocol
 
