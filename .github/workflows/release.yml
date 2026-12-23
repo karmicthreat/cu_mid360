@@ -1,0 +1,72 @@
+# Pushing a tag such as v1.0.1 runs all of CI, publishes that version to
+# crates.io and creates the GitHub release.
+#
+# To release: raise `version` in Cargo.toml on main, then
+#   git tag v1.0.1 && git push origin v1.0.1
+#
+# crates.io trusts this file by its name (Trusted Publishing), so no token is
+# stored. It cannot do so for a new crate: the first version is published by
+# hand before its tag is pushed. A version that is already there is not
+# published again, so a failed run can also be run again.
+name: Release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - id: check
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::the tag is $GITHUB_REF_NAME, Cargo.toml has $version"; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::the tag is not on main"; exit 1
+          fi
+          status=$(curl -sS --retry 3 -o index -w '%{http_code}' https://index.crates.io/cu/-m/cu-mid360)
+          case $status in
+            200) if jq -e --arg v "$version" 'select(.vers == $v)' index > /dev/null; then publish=false; else publish=true; fi ;;
+            404) publish=true ;;
+            *) echo "::error::crates.io answered $status"; exit 1 ;;
+          esac
+          echo "publish=$publish" | tee -a "$GITHUB_OUTPUT"
+
+  ci:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+
+  release:
+    needs: [check, ci]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the GitHub release
+      id-token: write # Trusted Publishing
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+        if: needs.check.outputs.publish == 'true'
+      - run: cargo publish
+        if: needs.check.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+      - run: gh release view "$GITHUB_REF_NAME" || gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
