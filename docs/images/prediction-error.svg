@@ -40,5 +40,5 @@
 <circle cx="680.0" cy="254.0" r="4.5" fill="#257de0" stroke="#ffffff" stroke-width="1.5"/>
 <text x="692.0" y="235.9" font-size="12" fill="#191919" text-anchor="start" font-weight="400">last points of any laser</text>
 <text x="692.0" y="268.0" font-size="12" fill="#191919" text-anchor="start" font-weight="400">same laser only</text>
-<text x="337.1" y="271.5" font-size="12" fill="#191919" text-anchor="middle" font-weight="600">0.0097°</text>
+<text x="345.1" y="269.5" font-size="12" fill="#191919" text-anchor="start" font-weight="600">0.0097°</text>
 </svg>

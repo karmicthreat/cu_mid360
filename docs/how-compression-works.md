@@ -16,18 +16,7 @@ how the lidar scans. That is what this format uses.
 2. It stores only the difference between the real value and the prediction.
 3. The decoder makes the same prediction and adds the difference.
 
-```mermaid
-flowchart LR
-  A[UDP packets] --> B[Block of up to<br/>256 packets]
-  B --> C[Headers, times,<br/>IMU data]
-  B --> D[Points, split<br/>by laser]
-  D --> E[Predict each point]
-  E --> F[Small differences]
-  C --> G[One column<br/>per field]
-  F --> G
-  G --> H[pco:<br/>fewer bits]
-  H --> I[Block with<br/>checksums]
-```
+![Packets become a block: headers, times and IMU data go into columns; points are split by laser, predicted, and their differences go into columns; pco packs them; the block gets checksums](images/pipeline.svg)
 
 **Why nothing is lost.** The differences are whole numbers of millimetres, and are stored
 exactly. A bad prediction gives a large difference, which costs space but never accuracy.
