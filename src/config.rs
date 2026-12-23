@@ -109,10 +109,18 @@ pub struct Mid360Config {
     /// `name-1.pcap`, `name-2.pcap`, … next to it (logged), also after a stop
     /// and start. Give each task its own name.
     pub record_pcap: Option<String>,
-    /// `replay_pcap`: read datagrams from this pcap instead of a socket (the
-    /// task binds nothing and does no device bring-up). A merged file with
-    /// several streams is fine (the bind port picks one); the recorder does not
-    /// write one.
+    /// `record_compress`: compress that file (see `crate::compress`). Needs the
+    /// `compress` feature. Default `false`: a pcap file.
+    pub record_compress: bool,
+    /// `record_priority`: `SCHED_FIFO` priority 1–99 for the thread that writes
+    /// the recording (Linux); unset = normal.
+    pub record_priority: Option<u8>,
+    /// `record_cpu`: CPU to pin that thread to (Linux); unset = unchanged.
+    pub record_cpu: Option<usize>,
+    /// `replay_pcap`: read datagrams from this pcap or compressed recording
+    /// instead of a socket (the task binds nothing and does no device
+    /// bring-up). A merged file with several streams is fine (the bind port
+    /// picks one); the recorder does not write one.
     pub replay_pcap: Option<String>,
     /// `replay_pace`: release replayed datagrams at their captured rate.
     pub replay_pace: bool,
@@ -310,6 +318,18 @@ impl Mid360Config {
                 "mid360: start_streaming needs lidar_ip, or auto_configure to find the lidar",
             ));
         }
+        let record_pcap = get(c, "record_pcap")?;
+        let record_compress = get(c, "record_compress")?.unwrap_or(false);
+        if record_compress && record_pcap.is_none() {
+            return Err(CuError::from(
+                "mid360: record_compress needs record_pcap, the file to write",
+            ));
+        }
+        if record_compress && !cfg!(feature = "compress") {
+            return Err(CuError::from(
+                "mid360: record_compress needs the `compress` feature of cu-mid360",
+            ));
+        }
         Ok(Self {
             point_bind: get::<String>(c, "point_bind")?
                 .unwrap_or_else(|| DEFAULT_POINT_BIND.to_string()),
@@ -349,7 +369,10 @@ impl Mid360Config {
                 max_lost_per_window: get::<u64>(c, "max_lost_per_window")?,
                 min_packets_per_window: get::<u64>(c, "min_packets_per_window")?,
             },
-            record_pcap: get(c, "record_pcap")?,
+            record_pcap,
+            record_compress,
+            record_priority: get_in_range(c, "record_priority", 1..=99)?,
+            record_cpu: get::<u32>(c, "record_cpu")?.map(|n| n as usize),
             replay_pcap: get(c, "replay_pcap")?,
             replay_pace: get(c, "replay_pace")?.unwrap_or(false),
             capture_thread,
@@ -457,12 +480,15 @@ mod tests {
         cc.set("ring_slots", 64u32);
         cc.set("capture_priority", 80u32);
         cc.set("capture_cpu", 3u32);
+        cc.set("record_priority", 5u32);
+        cc.set("record_cpu", 2u32);
         cc.set("rx_timestamping", "off".to_string());
         let c = Mid360Config::from_component(Some(&cc)).unwrap();
         assert_eq!(
             (c.ring_slots, c.capture_priority, c.capture_cpu),
             (Some(64), Some(80), Some(3))
         );
+        assert_eq!((c.record_priority, c.record_cpu), (Some(5), Some(2)));
         let b = Mid360Config::point_batch_from_component(Some(&cc)).unwrap();
         assert_eq!(b.rx_timestamping, RxTimestamping::Off, "explicit key wins");
         cc.set("capture_priority", 0u32);
@@ -540,6 +566,18 @@ mod tests {
             ));
             assert!(Mid360Config::from_component(Some(&cc)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn record_compress_needs_a_file_and_the_feature() {
+        let alone = ron_config(r#""record_compress": true"#);
+        assert!(Mid360Config::from_component(Some(&alone)).is_err());
+        let both = ron_config(r#""record_compress": true, "record_pcap": "a.m36z""#);
+        let c = Mid360Config::from_component(Some(&both));
+        assert_eq!(
+            c.is_ok_and(|c| c.record_compress),
+            cfg!(feature = "compress")
+        );
     }
 
     #[test]

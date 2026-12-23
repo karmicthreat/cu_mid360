@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 264" width="860" height="264" role="img" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title>The same recording, compressed</title><desc>pcap 18.57 MB, gzip 8.78, zstd 6.87, xz 5.43, this format 2.72.</desc>
+<rect width="860" height="264" rx="8" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-size="16" fill="#191919" text-anchor="start" font-weight="600">The same recording, compressed</text>
+<text x="24.0" y="50.0" font-size="12" fill="#666666" text-anchor="start" font-weight="400">6.2 s of points and IMU, 14,056 packets, size in MB</text>
+<text x="262.0" y="89.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">pcap</text>
+<path d="M272 74h476.0a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-476.0z" fill="#b8b8b8"/>
+<text x="760.0" y="89.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">18.57</text>
+<text x="262.0" y="123.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">gzip -9</text>
+<path d="M272 108h222.9a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-222.9z" fill="#b8b8b8"/>
+<text x="506.9" y="123.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">8.78</text>
+<text x="262.0" y="157.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">zstd -19</text>
+<path d="M272 142h173.6a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-173.6z" fill="#b8b8b8"/>
+<text x="457.6" y="157.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">6.87</text>
+<text x="262.0" y="191.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">xz -6</text>
+<path d="M272 176h136.4a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-136.4z" fill="#b8b8b8"/>
+<text x="420.4" y="191.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">5.43</text>
+<text x="262.0" y="225.0" font-size="13" fill="#191919" text-anchor="end" font-weight="400">this format</text>
+<path d="M272 210h66.3a4 4 0 0 1 4 4v12a4 4 0 0 1 -4 4h-66.3z" fill="#257de0"/>
+<text x="350.3" y="225.0" font-size="13" fill="#191919" text-anchor="start" font-weight="400">2.72</text>
+<line x1="272.0" y1="68.0" x2="272.0" y2="236.0" stroke="#9c9c9c" stroke-width="1" />
+</svg>

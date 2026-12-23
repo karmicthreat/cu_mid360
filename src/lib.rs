@@ -82,6 +82,8 @@
 #![forbid(unsafe_code)]
 
 pub mod capture;
+#[cfg(feature = "compress")]
+pub mod compress;
 pub mod control;
 pub mod ingest;
 mod offset;

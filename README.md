@@ -33,6 +33,7 @@ from. The comment in the RON file says what to change for a real lidar.
 | `dump` | checks that data arrives, and prints packet counts |
 | `state` | prints the lidar's health and time sync |
 | `capture_latency` | measures the capture thread |
+| `convert` | compresses a recording, or turns a compressed one into a pcap |
 
 ## Status
 
@@ -289,11 +290,42 @@ A window that breaks a limit logs a warning.
 | Key | Default | Meaning |
 |---|---|---|
 | `record_pcap` | *(none)* | write every datagram to this pcap file, one name per task. An existing file is kept: the recording goes to `name-1.pcap`, `name-2.pcap`, … If the disk is too slow, the oldest records are dropped and counted |
-| `replay_pcap` | *(none)* | read from this pcap file, not the network. A replay never sends commands to a lidar |
+| `record_compress` | `false` | compress that file ([below](#compressed-recordings)). Needs the `compress` feature |
+| `record_priority` | *(normal)* | `SCHED_FIFO` priority 1–99 for the thread that writes the recording (Linux; needs `CAP_SYS_NICE` or an rtprio limit). By default it has normal scheduling, also if the Copper loop is real-time |
+| `record_cpu` | *(none)* | pin that thread to this CPU (Linux). By default it may use the CPUs of the thread that starts the task: set this if your Copper loop is pinned |
+| `replay_pcap` | *(none)* | read from this pcap or compressed file, not the network. A replay never sends commands to a lidar |
 | `replay_pace` | `false` | replay at the recorded speed, not one datagram per cycle |
 
 A recording is a normal pcap file. Receive timestamps are kept in a trailer after
 each packet; its layout may still change, so do not rely on it in other programs.
+
+#### Compressed recordings
+
+With the `compress` feature and `record_compress: true`, the recording takes about a
+sixth of the space of a pcap, and nothing is lost: a replay gives the same payload
+bytes, addresses and receive timestamps. `replay_pcap` reads both kinds of file.
+
+```ron
+config: { "record_pcap": "points.m36z", "record_compress": true },
+```
+
+| 6.2 s of a real Mid-360, points and IMU | Size | Per hour |
+|---|---|---|
+| pcap | 18.6 MB | 10.9 GB |
+| compressed | 2.7 MB | 1.6 GB |
+
+- The thread that writes the file does the work, about 1 % of one core of an Apple
+  laptop. The capture thread and the Copper loop only copy the packet, as for a pcap.
+- Each block, 0.12 s of points or 1 s of slower streams, is handed to the system as soon
+  as it is full; data waits at most about 2 s. So a crash of the program loses little. A
+  power cut can lose more: the driver does not force the data to the disk (`fsync`).
+- Damage costs only the blocks it is in. A replay goes on after it, and logs how many
+  blocks are missing and how many records a slow disk had lost.
+- Points are packed as single return, the only mode in Livox's protocol document.
+- To open a recording in Wireshark, make a pcap of it:
+  `cargo run --release --features compress --example convert -- points.m36z points.pcap`
+- [How it works](docs/how-compression-works.md), and the
+  [description of the format](docs/compressed-recording.md).
 
 ## Protocol
 

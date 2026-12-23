@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 230" width="860" height="230" role="img" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title>From packets to a block</title><desc>Packets are collected into a block. Headers, times and IMU data go straight into columns. Points are split by laser and predicted, and the differences go into columns. pco packs the columns, and the block gets checksums.</desc>
+<rect width="860" height="230" rx="8" fill="#ffffff"/>
+<text x="24.0" y="30.0" font-size="16" fill="#191919" text-anchor="start" font-weight="600">From packets to a block</text>
+<defs><marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L8 4L0 8z" fill="#666666"/></marker></defs>
+<rect x="24" y="115" width="118" height="50" rx="6" fill="#f4f4f4" stroke="#cfcfcf"/>
+<text x="83.0" y="137.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">up to 256</text>
+<text x="83.0" y="154.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">UDP packets</text>
+<rect x="166" y="60" width="118" height="50" rx="6" fill="#f4f4f4" stroke="#cfcfcf"/>
+<text x="225.0" y="82.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">headers, times,</text>
+<text x="225.0" y="99.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">IMU data</text>
+<rect x="166" y="150" width="118" height="50" rx="6" fill="#e4effc" stroke="#257de0"/>
+<text x="225.0" y="172.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">points, split</text>
+<text x="225.0" y="189.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">by laser</text>
+<rect x="308" y="150" width="118" height="50" rx="6" fill="#e4effc" stroke="#257de0"/>
+<text x="367.0" y="172.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">predict</text>
+<text x="367.0" y="189.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">each point</text>
+<rect x="450" y="150" width="118" height="50" rx="6" fill="#e4effc" stroke="#257de0"/>
+<text x="509.0" y="172.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">small</text>
+<text x="509.0" y="189.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">differences</text>
+<rect x="592" y="60" width="118" height="50" rx="6" fill="#f4f4f4" stroke="#cfcfcf"/>
+<text x="651.0" y="82.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">one column</text>
+<text x="651.0" y="99.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">per field</text>
+<rect x="592" y="150" width="118" height="50" rx="6" fill="#f4f4f4" stroke="#cfcfcf"/>
+<text x="651.0" y="172.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">pco:</text>
+<text x="651.0" y="189.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">fewer bits</text>
+<polyline points="142.0,132.0 154.0,132.0 154.0,85.0 164.0,85.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="142.0,148.0 154.0,148.0 154.0,175.0 164.0,175.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="284.0,175.0 306.0,175.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="426.0,175.0 448.0,175.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="284.0,85.0 590.0,85.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="568.0,175.0 580.0,175.0 580.0,97.0 590.0,97.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<polyline points="651.0,110.0 651.0,148.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<rect x="724" y="150" width="118" height="50" rx="6" fill="#f4f4f4" stroke="#cfcfcf"/>
+<text x="783.0" y="172.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">block with</text>
+<text x="783.0" y="189.0" font-size="12.5" fill="#191919" text-anchor="middle" font-weight="400">checksums</text>
+<polyline points="710.0,175.0 722.0,175.0" fill="none" stroke="#666666" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#a)"/>
+<circle cx="30.0" cy="215.0" r="5" fill="#e4effc" stroke="#257de0"/>
+<text x="42.0" y="219.0" font-size="11" fill="#666666" text-anchor="start" font-weight="400">specific to the Mid-360</text>
+</svg>

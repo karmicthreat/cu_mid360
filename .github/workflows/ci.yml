@@ -18,8 +18,9 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        # With Copper (the default), with its reflection, and without Copper.
-        features: ["", "--features reflect", "--no-default-features"]
+        # With Copper (the default), with its reflection, and without Copper;
+        # compressed recordings with and without it.
+        features: ["", "--features reflect", "--features compress", "--no-default-features", "--no-default-features --features compress"]
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -29,6 +30,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets ${{ matrix.features }} -- -D warnings
       - run: cargo test --all-targets ${{ matrix.features }}
+      # As root, the only one here who may be real-time.
+      - run: cargo test --lib real_time ${{ matrix.features }}
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo MID360_TEST_REAL_TIME=1
       - run: cargo test --doc ${{ matrix.features }}
       - run: cargo doc --no-deps ${{ matrix.features }}
         env:

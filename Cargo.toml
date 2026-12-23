@@ -25,6 +25,8 @@ default = ["copper"]
 copper = ["dep:cu29", "dep:cu29-build", "dep:cu-sensor-payloads", "dep:bincode", "dep:serde"]
 # Copper's reflection, which its remote debugging and Bevy tools use.
 reflect = ["copper", "cu29/reflect", "cu-sensor-payloads/reflect"]
+# Compressed recordings.
+compress = ["dep:pco"]
 
 [dependencies]
 cu29 = { version = "~1.4.0", optional = true }
@@ -33,6 +35,8 @@ cu-sensor-payloads = { version = "~1.4.0", optional = true }
 bincode = { package = "cu-bincode", version = "~2.3.0", default-features = false, features = ["derive", "alloc"], optional = true }
 serde = { version = "1", default-features = false, features = ["derive", "alloc"], optional = true }
 crc = "3"
+# Defines a part of the recording format: see `compress.rs` before a change.
+pco = { version = "~1.1", optional = true }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
 socket2 = "0.5"
 
@@ -51,6 +55,10 @@ proptest = "1"
 [[example]]
 name = "copper"
 required-features = ["copper"]
+
+[[example]]
+name = "convert"
+required-features = ["compress"]
 
 [[example]]
 name = "capture_latency"
