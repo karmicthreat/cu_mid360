@@ -56,7 +56,7 @@ from. The comment in the RON file says what to change for a real lidar.
 [dependencies]
 cu29 = "1.4"
 cu-sensor-payloads = "1.4"
-cu-mid360 = { git = "https://github.com/karmicthreat/cu_mid360" }
+cu-mid360 = "1.0"
 ```
 
 ```ron
@@ -101,7 +101,7 @@ runtime: (rate_target_hz: 3000),
 
 ```toml
 [dependencies]
-cu-mid360 = { git = "https://github.com/karmicthreat/cu_mid360", default-features = false }
+cu-mid360 = { version = "1.0", default-features = false }
 ```
 
 This gives you the packet parser, the capture thread, recording and replay, the

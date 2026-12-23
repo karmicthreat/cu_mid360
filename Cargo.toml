@@ -1,6 +1,6 @@
 [package]
 name = "cu-mid360"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.98"
 authors = ["Richard Nienhuis"]
@@ -11,6 +11,9 @@ categories = ["science::robotics", "hardware-support"]
 repository = "https://github.com/karmicthreat/cu_mid360"
 readme = "README.md"
 exclude = ["tests/", ".github/"]
+
+[package.metadata.docs.rs]
+features = ["compress"]
 
 [package.metadata.copper]
 kind = "source"
