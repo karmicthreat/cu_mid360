@@ -28,7 +28,7 @@ proptest! {
         synced_passthrough in any::<bool>(),
         packets in proptest::collection::vec(packet(), 1..200),
     ) {
-        let synced = if synced_passthrough { SyncedMode::Passthrough } else { SyncedMode::Anchor };
+        let synced = if synced_passthrough { SyncedMode::Passthrough } else { SyncedMode::MinOffset };
         let mut c = DeviceClock::with_modes(synced, UnsyncedMode::MinOffset, MinOffsetFilter::default());
         let mut last = 0u64;
         for (dev, host, rx, is_synced) in packets {

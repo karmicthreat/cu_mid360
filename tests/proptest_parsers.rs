@@ -147,10 +147,9 @@ proptest! {
         device in any::<u64>(),
         host in any::<u64>(),
     ) {
-        // Unsynced packets echo host_now exactly and never anchor.
+        // Unsynced packets echo host_now exactly.
         let mut c = DeviceClock::new();
         prop_assert_eq!(c.map(device, host, false), host);
-        prop_assert!(!c.is_anchored());
         prop_assert_eq!(c.backward_glitches(), 0);
     }
 }

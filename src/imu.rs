@@ -81,7 +81,7 @@ impl Mid360Imu {
             hardware_is_copper: cfg.rx_hardware_is_copper_time,
             max_age_ns: cfg.rx_max_age_ns(Stream::Imu),
         };
-        StreamTracker::new("imu", cfg.device_clock(), rx, watch, batch)
+        StreamTracker::new("imu", cfg.task_clock(live), rx, watch, batch)
     }
 
     /// Construct with an injected [`PacketSource`] instead of a real socket — the

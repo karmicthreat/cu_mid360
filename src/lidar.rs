@@ -189,7 +189,7 @@ impl Mid360Lidar {
             hardware_is_copper: cfg.rx_hardware_is_copper_time,
             max_age_ns: cfg.rx_max_age_ns(Stream::Points),
         };
-        StreamTracker::new("lidar", cfg.device_clock(), rx, watch, batch)
+        StreamTracker::new("lidar", cfg.task_clock(live), rx, watch, batch)
     }
 
     /// Construct with an injected [`PacketSource`] instead of binding a real UDP

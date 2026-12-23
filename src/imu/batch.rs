@@ -23,7 +23,7 @@ use crate::tracker::{BatchSource, BatchTask, StreamTracker};
 /// explicit `capture_thread: false` reads the socket directly (backlog
 /// unknown). Everything else is [`Mid360Imu`]'s: the same config keys, passive
 /// listener, sequence accounting and `DeviceClock` mapping, except the clock
-/// defaults, which are the point batch's: `clock_synced: anchor` and
+/// defaults, which are the point batch's: `clock_synced: min_offset` and
 /// `clock_unsynced: min_offset`, so each sample's `time` is its lidar stamp
 /// mapped through the clock and the samples of a batch are spaced by their
 /// lidar stamps (the plain `Mid360Imu` keeps `host_now`). Set
@@ -170,7 +170,8 @@ mod tests {
                 h.time_type = TimeType::Ptp;
                 assert!(p.push(&datagram(h, &imu_sample(1.0)), lidar, None, None));
             }
-            let now = 10_000_000_000 + u64::from(k) * 10_000_000;
+            // Copper on the lidar's master clock, just after the newer sample.
+            let now = d0 + 5_100_000 + u64::from(k) * 10_000_000;
             mock.set_value(now);
             task.process(&ctx, &mut out).expect("process");
             let b = out.0.payload().expect("batch");
@@ -194,7 +195,7 @@ mod tests {
     }
 
     /// Synced samples in an IMU batch are placed by their lidar stamps by
-    /// default (`anchor`, as the point batch), not all at the cycle's time.
+    /// default (`min_offset`, as the point batch), not all at the cycle's time.
     #[test]
     fn synced_imu_batch_is_spaced_by_the_lidar_stamps_by_default() {
         assert_spaced_by_lidar_stamps(&synced_imu_batches(None));

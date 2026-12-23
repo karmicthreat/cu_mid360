@@ -65,6 +65,10 @@ name = "seam_integration"
 required-features = ["copper"]
 
 [[test]]
+name = "real_clock"
+required-features = ["copper"]
+
+[[test]]
 name = "batch_rates"
 required-features = ["copper"]
 

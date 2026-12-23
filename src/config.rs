@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 
 use crate::capture::Stream;
 use crate::ingest::RxTimestamping;
+use crate::offset::SharedOffsets;
 use crate::protocol::{MotorSpeed, PointRate};
 use crate::stats::{DEFAULT_STAMP_GAP_TOLERANCE_NS, DEFAULT_WINDOW_NS, StatsLimits};
 use crate::timebase::{
@@ -69,18 +70,15 @@ pub struct Mid360Config {
     /// timebase, so hardware receive stamps can be used as copper time as they
     /// are (default false: hardware stamps feed only the statistics).
     pub rx_hardware_is_copper_time: bool,
-    /// `clock_synced`: `anchor` | `passthrough` | `host_now`. Default per task:
-    /// `anchor` for the lidar and both batch tasks, `host_now` for the plain
+    /// `clock_synced`: `min_offset` | `passthrough` | `host_now`. Default per task:
+    /// `min_offset` for the lidar and both batch tasks, `host_now` for the plain
     /// IMU task (each plain task's original stamping). In a batch, every mode
     /// but `host_now` places a packet by its lidar stamp, so a batch is spaced
     /// by the lidar stamps; an explicit `host_now` gives the whole batch the
     /// cycle's time.
     ///
     /// `passthrough` is the right setting when copper runs on the same master
-    /// clock as the lidar (PTP). With `anchor`, the point and IMU tasks each
-    /// anchor on their own first synced packet, so their timelines can differ
-    /// by the difference between those two packets' transit times (no shared
-    /// clock between the tasks yet).
+    /// clock as the lidar (PTP).
     pub clock_synced: SyncedMode,
     /// `clock_unsynced`: `host_now` | `min_offset`. Default per task:
     /// `host_now` for the single-packet tasks, `min_offset` for the batch tasks
@@ -194,11 +192,25 @@ impl Mid360Config {
     /// The [`DeviceClock`] these keys select.
     #[must_use]
     pub fn device_clock(&self) -> DeviceClock {
-        DeviceClock::with_modes(
-            self.clock_synced,
-            self.clock_unsynced,
-            MinOffsetFilter::new(self.min_offset_window_ns, self.min_offset_drift_ppm),
-        )
+        DeviceClock::with_modes(self.clock_synced, self.clock_unsynced, self.filter())
+    }
+
+    /// As [`device_clock`](Self::device_clock), for a task. Packets that arrive in
+    /// real time (`live`, or a paced replay) say something about the lidar's
+    /// clock that holds for every task, so the tasks of an application share its
+    /// offset. A replay that runs as fast as it is read says nothing.
+    pub(crate) fn task_clock(&self, live: bool) -> DeviceClock {
+        let real_time = live || self.replay_pcap.is_some() && self.replay_pace;
+        let offsets = if real_time {
+            SharedOffsets::of_this_thread(self.filter())
+        } else {
+            SharedOffsets::private(self.filter())
+        };
+        DeviceClock::with_offsets(self.clock_synced, self.clock_unsynced, offsets)
+    }
+
+    fn filter(&self) -> MinOffsetFilter {
+        MinOffsetFilter::new(self.min_offset_window_ns, self.min_offset_drift_ppm)
     }
 
     /// How old a live receive stamp of `stream` may be and still be believed:
@@ -213,23 +225,23 @@ impl Mid360Config {
             .max(DEFAULT_RX_MAX_AGE_NS)
     }
 
-    /// Read the config with the lidar's defaults (`clock_synced = anchor`).
+    /// Read the config with the lidar's defaults (`clock_synced = min_offset`).
     pub fn from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
-        Self::read(config, SyncedMode::Anchor, UnsyncedMode::HostNow, false)
+        Self::read(config, SyncedMode::MinOffset, UnsyncedMode::HostNow, false)
     }
 
     /// Read the config with the point-batch task's defaults: the lidar's, but
     /// `capture_thread` defaults to on and `clock_unsynced` to `min_offset`.
     pub fn point_batch_from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
-        Self::read(config, SyncedMode::Anchor, UnsyncedMode::MinOffset, true)
+        Self::read(config, SyncedMode::MinOffset, UnsyncedMode::MinOffset, true)
     }
 
     /// Read the config with the IMU-batch task's defaults, the same as the
-    /// point batch's: `capture_thread` on, `clock_synced` `anchor` (not the
+    /// point batch's: `capture_thread` on, `clock_synced` `min_offset` (not the
     /// plain IMU task's `host_now`, which would give every sample of a batch
     /// the cycle's time) and `clock_unsynced` `min_offset`.
     pub fn imu_batch_from_component(config: Option<&ComponentConfig>) -> CuResult<Self> {
-        Self::read(config, SyncedMode::Anchor, UnsyncedMode::MinOffset, true)
+        Self::read(config, SyncedMode::MinOffset, UnsyncedMode::MinOffset, true)
     }
 
     /// Read the config with the IMU task's defaults: as
@@ -346,7 +358,7 @@ mod tests {
         let c = Mid360Config::from_component(None).expect("defaults");
         assert_eq!(c.rx_timestamping, RxTimestamping::Off);
         assert!(!c.rx_hardware_is_copper_time);
-        assert_eq!(c.clock_synced, SyncedMode::Anchor);
+        assert_eq!(c.clock_synced, SyncedMode::MinOffset);
         assert_eq!(c.clock_unsynced, UnsyncedMode::HostNow);
         let imu = Mid360Config::imu_from_component(None).expect("defaults");
         assert_eq!(imu.clock_synced, SyncedMode::HostNow, "IMU keeps host time");
@@ -381,7 +393,7 @@ mod tests {
     #[test]
     fn imu_clock_keys_are_independent() {
         // Setting only the unsynced mode must not switch synced IMU packets
-        // from host time to the anchor.
+        // from host time to the lidar's stamps.
         let mut cc = ComponentConfig::new();
         cc.set("clock_unsynced", "min_offset".to_string());
         let c = Mid360Config::imu_from_component(Some(&cc)).expect("parse");
@@ -412,11 +424,11 @@ mod tests {
         let b = Mid360Config::point_batch_from_component(None).unwrap();
         assert!(b.capture_thread);
         assert_eq!(b.rx_timestamping, RxTimestamping::Software);
-        assert_eq!(b.clock_synced, SyncedMode::Anchor);
+        assert_eq!(b.clock_synced, SyncedMode::MinOffset);
         let i = Mid360Config::imu_batch_from_component(None).unwrap();
         // Both batch tasks place synced packets by their lidar stamps; the
         // plain IMU task keeps host time.
-        assert_eq!(i.clock_synced, SyncedMode::Anchor);
+        assert_eq!(i.clock_synced, SyncedMode::MinOffset);
         // Batch tasks place unsynced packets by their own stamps; plain tasks
         // keep host time.
         assert_eq!(b.clock_unsynced, UnsyncedMode::MinOffset);
@@ -464,8 +476,8 @@ mod tests {
     fn a_bad_value_is_an_error_that_names_the_key() {
         for (key, value) in [
             ("rx_timestamping", Value::from("on".to_string())),
-            ("clock_synced", Value::from("Anchor".to_string())),
-            ("clock_unsynced", Value::from("anchor".to_string())),
+            ("clock_synced", Value::from("Passthrough".to_string())),
+            ("clock_unsynced", Value::from("passthrough".to_string())),
             ("cmd_port", Value::from(65_536u32)),
             ("cmd_port", Value::from(0u32)),
             ("host_prefix_len", Value::from(33u32)),

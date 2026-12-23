@@ -21,7 +21,7 @@ use crate::protocol::{Header, SeqEvent, classify_seq};
 use crate::ratelimit::RateLimiter;
 use crate::source::log_events;
 use crate::stats::{BREACH_SLOW_LOOP, Mid360StreamStats, StreamStatsAccumulator};
-use crate::timebase::{DeviceClock, RxHost, RxTimebase, wall_now_ns};
+use crate::timebase::{DeviceClock, RxHost, RxTimebase, WallWatch, wall_now_ns};
 
 /// An accumulator plus the rate limiter for its breach warning.
 #[derive(Debug)]
@@ -49,8 +49,11 @@ pub struct StreamTracker {
     loss_rl: RateLimiter,
     clock: DeviceClock,
     rx: RxTimebase,
+    wall: WallWatch,
     last_clock_glitches: u64,
     clock_rl: RateLimiter,
+    last_refused: u64,
+    refused_rl: RateLimiter,
     /// The source's cumulative counts at the previous poll.
     capture_last: CaptureCounts,
     capture_loss_rl: RateLimiter,
@@ -99,8 +102,11 @@ impl StreamTracker {
             loss_rl: RateLimiter::warn_default(),
             clock,
             rx,
+            wall: WallWatch::default(),
             last_clock_glitches: 0,
             clock_rl: RateLimiter::warn_default(),
+            last_refused: 0,
+            refused_rl: RateLimiter::warn_default(),
             capture_last: CaptureCounts::default(),
             capture_loss_rl: RateLimiter::warn_default(),
             capture_reject_rl: RateLimiter::warn_default(),
@@ -362,28 +368,22 @@ impl StreamTracker {
         seq
     }
 
-    /// The receive time of an accepted packet, in copper time, when its
-    /// mapping uses it (see [`DeviceClock::wants_rx`]).
+    /// The receive time of an accepted packet, in copper time.
     ///
     /// `wall_ns` is the wall clock paired with `now`: the batch tasks read it
     /// once per cycle next to `ctx.now()`; `None` reads it here on first use
     /// (only a live software/thread stamp needs it).
-    fn rx_host(
-        &self,
-        now: CuTime,
-        wall_ns: &mut Option<u64>,
-        h: &Header,
-        dg: &Datagram<'_>,
-    ) -> RxHost {
-        // Converting the receive stamp may read the wall clock: only when used.
-        let synced = h.time_type.is_synced();
-        if !self.clock.wants_rx(h.timestamp_ns, now.as_nanos(), synced) {
-            return RxHost::Unusable;
+    fn rx_host(&mut self, now: CuTime, wall_ns: &mut Option<u64>, dg: &Datagram<'_>) -> RxHost {
+        let now = now.as_nanos();
+        if self.rx.uses_wall_clock(dg.rx_stamp) {
+            let wall = *wall_ns.get_or_insert_with(wall_now_ns);
+            if self.wall.stepped(now, wall) {
+                return RxHost::Implausible;
+            }
         }
-        self.rx
-            .to_copper(dg.rx_stamp, dg.replay_lag_ns, now.as_nanos(), || {
-                *wall_ns.get_or_insert_with(wall_now_ns)
-            })
+        self.rx.to_copper(dg.rx_stamp, dg.replay_lag_ns, now, || {
+            *wall_ns.get_or_insert_with(wall_now_ns)
+        })
     }
 
     /// Map an accepted packet's device stamp to copper time through the
@@ -399,12 +399,13 @@ impl StreamTracker {
         dg: &Datagram<'_>,
     ) -> CuTime {
         let synced = h.time_type.is_synced();
-        let rx = self.rx_host(now, wall_ns, h, dg);
+        let rx = self.rx_host(now, wall_ns, dg);
+        self.clock.set_lidar(dg.src.ip());
         let t = CuTime::from_nanos(
             self.clock
                 .map_rx(h.timestamp_ns, now.as_nanos(), rx, synced),
         );
-        self.warn_glitches(ctx, now);
+        self.warn_clock(ctx, now);
         t
     }
 
@@ -418,24 +419,23 @@ impl StreamTracker {
         h: &Header,
         dg: &Datagram<'_>,
     ) {
-        let synced = h.time_type.is_synced();
-        let rx = self.rx_host(now, wall_ns, h, dg);
-        self.clock
-            .observe(h.timestamp_ns, now.as_nanos(), rx, synced);
+        let rx = self.rx_host(now, wall_ns, dg);
+        self.clock.set_lidar(dg.src.ip());
+        self.clock.observe(h.timestamp_ns, now.as_nanos(), rx);
     }
 
     /// A batch task's second pass: map every entry of `batch` with what the
     /// whole batch told the clock, so each is its device stamp plus one
-    /// estimate (or the anchor), and no entry is pinned to the cycle's time.
+    /// estimate, and no entry is pinned to the cycle's time.
     pub(crate) fn settle<B: BatchPayload>(&mut self, ctx: &CuContext, now: CuTime, batch: &mut B) {
         let clock = &mut self.clock;
         batch.for_each_time(&mut |device_ns, synced, time| {
             *time = CuTime::from_nanos(clock.map_observed(device_ns, now.as_nanos(), synced));
         });
-        self.warn_glitches(ctx, now);
+        self.warn_clock(ctx, now);
     }
 
-    fn warn_glitches(&mut self, ctx: &CuContext, now: CuTime) {
+    fn warn_clock(&mut self, ctx: &CuContext, now: CuTime) {
         let glitches = self.clock.backward_glitches();
         if glitches > self.last_clock_glitches {
             self.last_clock_glitches = glitches;
@@ -445,6 +445,18 @@ impl StreamTracker {
                     "mid360 {}: device clock stepped backwards (clamped; {} total)",
                     self.who,
                     glitches
+                );
+            }
+        }
+        let refused = self.clock.passthrough_refused();
+        if refused > self.last_refused {
+            self.last_refused = refused;
+            if self.refused_rl.allow(now) {
+                warning!(
+                    ctx,
+                    "mid360 {}: clock_synced is passthrough, but the lidar's time is not copper's; estimating the offset instead ({} packets)",
+                    self.who,
+                    refused
                 );
             }
         }

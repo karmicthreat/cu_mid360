@@ -202,10 +202,42 @@ Every key is optional. A value of the wrong type or out of range is an error at 
 |---|---|---|
 | `rx_timestamping` | `off` (`software` with the capture thread) | `software` = kernel receive stamps (`CLOCK_REALTIME`); `hardware` = NIC stamps (the card must stamp **all** packets, e.g. `hwstamp_ctl -r 1`; `ptp4l` may turn it on for PTP packets only; falls back to software, logged once). **Linux only** — elsewhere stamps are absent (one warning) |
 | `rx_hardware_is_copper_time` | `false` | the NIC's PTP hardware clock *is* the copper timebase, so `hardware` receive stamps may be used as copper time (by `min_offset`); otherwise hardware stamps only feed the statistics |
-| `clock_synced` | `anchor` (lidar, both batch tasks), `host_now` (plain IMU) | synced (PTP/GPS) packets: `anchor` = first-packet anchor + device deltas, anchored again when the lidar's clock steps; `passthrough` = the device stamp *is* copper time, both clamped monotonic; `host_now` = ignore the device stamp, use `ctx.now()` (in a batch task: one time for the whole cycle). Use `passthrough` when copper runs on the same master clock as the lidar; with `anchor`, the point and IMU tasks each anchor on their own first packet, so their timelines can differ by the transit-time difference of those packets |
-| `clock_unsynced` | `host_now` (`min_offset` in batch tasks) | unsynced packets: `host_now` = `ctx.now()` (in a batch task: one time for the whole cycle); `min_offset` = device stamp + a sliding-window minimum of (receive time − device time) |
-| `min_offset_window_ms` | `2000` | `min_offset` filter window |
-| `min_offset_drift_ppm` | `50` | `min_offset` filter drift allowance |
+| `clock_synced` | `min_offset` (lidar, both batch tasks), `host_now` (plain IMU) | synced (PTP/GPS) packets: `min_offset` = as below; `passthrough` = the lidar's stamp *is* copper time, for a Copper clock that follows the same master; `host_now` = ignore the stamp, use `ctx.now()` (in a batch task: one time for the whole cycle). While the lidar's time cannot be Copper's (over 100 ms ahead or 1 s behind), `passthrough` works as `min_offset` and logs a warning |
+| `clock_unsynced` | `host_now` (`min_offset` in batch tasks) | unsynced packets: `host_now` = `ctx.now()`; `min_offset` = the lidar's stamp + the estimated offset between the two clocks ([below](#what-the-times-mean)) |
+| `min_offset_window_ms` | `2000` | time over which the smallest delay is taken. Same in the point and IMU tasks, or they do not share the offset |
+| `min_offset_drift_ppm` | `50` | allowed error of the measured clock rate. Same in both tasks |
+
+#### What the times mean
+
+The lidar stamps points and IMU samples with one clock, and the driver passes those
+stamps on. It only moves them to Copper's time.
+
+- **One offset per lidar.** With `min_offset`, the driver follows the difference
+  between the two clocks from the packets with the smallest delay, and corrects for
+  clocks that run at different rates. The point and IMU tasks of an application
+  share this offset, so the time between a point and an IMU sample is what the lidar
+  stamped. Two lidars need different IP addresses.
+- **Use the IMU task too.** Point packets can wait up to about 4 ms in a buffer in the
+  lidar, and this wait changes while it runs. IMU packets do not wait. Without an IMU
+  task, point times move with that buffer.
+- **The IMU is late.** On one Mid-360 (firmware 13.18.2.44), turning on the spot, the
+  gyro was about 10 ms behind the points by the lidar's own stamps. The driver does
+  not correct this. Set it, or estimate it, in your localizer as the time offset
+  between lidar and IMU.
+- **Batch tasks** also give the lidar's own stamp of each packet, `device_ns`.
+
+At start, Copper measures the rate of its clock over 10 ms. The result is often tens
+of ppm off, and on a busy machine thousands. The driver corrects for it within about
+5 seconds. For a better Copper clock from the start, measure over 1 second:
+
+```rust
+let start = std::time::Instant::now();
+let clock = RobotClock::new_with_rtc(
+    move || start.elapsed().as_nanos() as u64,
+    |_| std::thread::sleep(std::time::Duration::from_secs(1)),
+);
+let app = App::builder().with_clock(clock); // and the rest, as usual
+```
 
 ### Statistics and limits
 

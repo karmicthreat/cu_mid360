@@ -311,7 +311,7 @@ mod tests {
         unsynced_batch_follows_the_lidar_stamps(false);
     }
 
-    /// Synced packets with the default `anchor`: like unsynced ones, placed by
+    /// Synced packets with the default `min_offset`: like unsynced ones, placed by
     /// their lidar stamps, strictly increasing within and across batches
     /// (the point batch's synced path, checked).
     #[test]
@@ -329,7 +329,7 @@ mod tests {
                 h.time_type = TimeType::Ptp;
                 assert!(p.push(&packet_with(h), lidar(), None, None));
             }
-            mock.set_value(10_000_000_000 + u64::from(k) * 10_000_000);
+            mock.set_value(10_000_000_000 + u64::from(k) * 21 * 480_000);
             let b = cycle(&mut task, &ctx, &mut out);
             assert_eq!(b.count(), 21);
             all.extend(b.packets().iter().map(|p| (p.time.as_nanos(), p.device_ns)));
@@ -460,11 +460,11 @@ mod tests {
         assert_eq!(got, (3_000..3_005).collect::<Vec<_>>());
     }
 
-    /// With `anchor` (the point batch default for synced packets) a packet is
-    /// anchored on its own receive time, not on the clock of the cycle that
+    /// With `min_offset` (the point batch default for synced packets) a packet is
+    /// placed by its own receive time, not on the clock of the cycle that
     /// drained it (finding 2).
     #[test]
-    fn anchor_places_a_queued_packet_at_its_receive_time() {
+    fn min_offset_places_a_queued_packet_at_its_receive_time() {
         let (mut p, c) = ring(16, 1500);
         let mut task =
             Mid360PointBatchSource::with_source(None, Box::new(Live(RingSource::new(c)))).unwrap();

@@ -84,6 +84,7 @@
 pub mod capture;
 pub mod control;
 pub mod ingest;
+mod offset;
 pub mod pcap;
 pub mod protocol;
 mod ring;
